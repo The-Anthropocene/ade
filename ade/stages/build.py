@@ -7,11 +7,10 @@ import os
 import subprocess
 import sys
 
-from ade import budget, graph, host, install, providers, records
+from ade import budget, decisions, graph, host, install, providers, records
 from ade.config import matches
 from ade.gitx import git
 from ade.stages import Result, land, lane_path, main, premise
-from ade.verbs import decide
 
 
 def _feed(ctx):
@@ -47,6 +46,12 @@ def met_evidence(answer):
     lines = [x.strip() for x in answer.splitlines() if x.strip()]
     last = lines[-1].strip("*`") if lines else ""
     return last[4:].strip() if last.startswith("MET:") else None
+
+
+def owed_evidence(answer):
+    """What the builder wrote on a line `OWED: ...` (evidence this lane cannot produce), or None."""
+    owed = [x.strip().strip("*`")[5:].strip() for x in answer.splitlines() if x.strip().strip("*`").startswith("OWED:")]
+    return owed[-1] if owed and owed[-1] else None
 
 
 _told = []  # the stale-trunk-skill line prints once per run
@@ -87,13 +92,13 @@ def project_rules(ctx, role, files, card=None):
     [budgets] rulings of them; past that one line says how many more govern: a role that never runs the handover still
     works under the project's contract."""
     voice = ctx.root / providers.role_cfg(ctx, role, card).get("voice", f"roles/{role}.voice.md")
-    live = [d for d in records.merged(ctx, "decision").values() if decide.state(d) == "ruling"]
+    live = [d for d in records.merged(ctx, "decision").values() if decisions.state(d) == "ruling"]
     rules = [d for d in live if d.get("standing")][::-1] + [
         d for d in reversed(live) if not d.get("standing") and any(matches(f, d["paths"]) for f in files)]
     cap = ctx.cfg["budgets"]["rulings"]
     more = [f"{len(rules) - cap} more ruling{'s' * (len(rules) - cap > 1)} govern{'s' * (len(rules) - cap == 1)}: `ade decide --rulings`"] * (len(rules) > cap)
     return "".join(f"\n\n{x}" for x in ([host.read(voice).strip()] if voice.is_file() else [])
-                   + [f"{d['id']}: {d['text']} {decide.by(d)}" for d in rules[:cap]] + more)
+                   + [f"{d['id']}: {d['text']} {decisions.by(d)}" for d in rules[:cap]] + more)
 
 
 def rework(ctx, c):
@@ -115,6 +120,8 @@ def run(ctx, c):
               f"If the done line is already met at base with no change, make none and end with the last line "
               f"\"MET: <one line of evidence>\"; "
               f"use MET only when you changed no file, and if you edited anything, end with {DONE}.\n"
+              f"If the done line asks for evidence this lane cannot produce (a screenshot, a browser walk, a run on "
+              f"another machine or a command you may not run), write one line \"OWED: <what>\" before your last line.\n"
               f"Land checks that every code file you add or change has {_feed(ctx)}; add it in this change, "
               f"then run `ade graph`.\n{TESTS}\nRun tests, builds and anything long as `ade q run -- <command>`.\n"
               f"When the card's done line is met, end your answer with a last line: {DONE}\n"
@@ -141,7 +148,7 @@ def run(ctx, c):
     evidence = None if rw else met_evidence(answer)  # a built lane is never closed as met at base
     if evidence is not None and not git(lp, "status", "--porcelain"):
         records.append(ctx, "card", {"id": c["id"], "status": "closed", "closed_why": f"met at base: {evidence}",
-                                     "closed_by": decide.who(), "closed_at": records.today().isoformat()})
+                                     "closed_by": decisions.who(), "closed_at": records.today().isoformat()})
         return Result("done", "closed: done line already met")
     # A builder cut off part-way (turn limit, lost session) leaves a half-built tree; it must not reach review.
     met = met_evidence(answer)  # MET after editing is a DONE claim: the lane has changes, so it advances
@@ -159,4 +166,6 @@ def run(ctx, c):
     if rw:  # providers.call marked it delivered: the next loop reads it built, and land asks again
         return Result("advance", f"rework: {land.rework_note(rw)}")
     note = f" (builder ended MET: {met})" if met is not None and not said_done(answer) else ""
+    owed = owed_evidence(answer)
+    note += f" (owed outside the lane: {owed})" if owed else ""
     return Result("advance", f"built with {providers.engine(ctx, 'builder', card=c)}{note}{providers.unhooked(c['id'])}")

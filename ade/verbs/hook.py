@@ -1,6 +1,6 @@
 # id: ade.verbs.hook
 # what: Claude Code hook entry: brief (first-edit briefing, protected paths), bash (the guard), read (secret Read/Grep under tracked: secret_ok), grep (graph notes on search output), turn-end (holds), start (handover)
-# cmd: ade hook brief|bash|read|grep|turn-end|start  (stdin: the hook event's JSON)
+# cmd: ade hook brief|bash|read|grep|turn-end|start  (stdin: the hook event's JSON, Claude's or agy's camelCase)
 # reads: stdin, graph.json, .ade/records.jsonl, .ade/seen/, .ade/kit.json
 # writes: .ade/seen/<session>.txt and <session>.grep.txt, .ade/grep-notes.jsonl, .ade/records.jsonl (hold)
 import json
@@ -14,10 +14,10 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from ade import config, graph, guard, host, install, records
+from ade import config, decisions as dec, graph, guard, host, install, records
 from ade.gitx import git
 from ade.refuse import Refusal, refuse
-from ade.verbs import decide, handover
+from ade.verbs import handover
 
 
 def add(p):
@@ -27,7 +27,26 @@ def add(p):
 _NOTE = []  # one line when ade.toml would not load and the template's defaults stand in
 
 
+_AGY = []  # set when the payload is agy's camelCase one; answers then take agy's shape
+_AGY_TOOLS = {"run_command": "Bash", "write_file": "Write", "edit_file": "Edit", "read_file": "Read"}
+_AGY_PATH = ("TargetFile", "AbsolutePath", "FilePath", "Path", "file_path", "path")
+
+
+def _agy(data):
+    """agy's camelCase PreToolUse payload (toolCall{name, args}) as the Claude-shaped dict the handlers read."""
+    call = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    ti = {"command": args.get("CommandLine") or args.get("command")}
+    path = next((args[k] for k in _AGY_PATH if isinstance(args.get(k), str)), None)
+    if path:
+        ti["file_path"] = path
+    return {**data, "tool_name": _AGY_TOOLS.get(call.get("name"), call.get("name")), "tool_input": ti,
+            "session_id": data.get("conversationId", "none"), "cwd": data.get("cwd") or (data.get("workspacePaths") or [None])[0]}
+
+
 def _say(event, **fields):
+    if _AGY:
+        return  # agy reads only a decision reply
     if _NOTE and "additionalContext" in fields:
         fields["additionalContext"] = (_NOTE.pop() + "\n\n" + fields["additionalContext"]).strip()
     print(json.dumps({"hookSpecificOutput": {"hookEventName": event, **fields}}))
@@ -53,8 +72,8 @@ def briefing(ctx, rel, g=None):
     # Briefing order only: headed product code, then headerless scratch, then tests (each by path).
     shown = sorted(callers, key=lambda c: ((g["files"].get(c) or {}).get("test", False),
                                            not (g["files"].get(c) or {}).get("header"), c))
-    decisions = [d for d in decide.unsettled(ctx)
-                 if config.matches(rel, d["paths"]) and decide.state(d) != "retired"]
+    decisions = [d for d in dec.unsettled(ctx)
+                 if config.matches(rel, d["paths"]) and dec.state(d) != "retired"]
     rulings = [d for d in decisions if d.get("kind", "ruling") == "ruling"]
     decisions = [d for d in decisions if d not in rulings]
     from ade.stages import test as test_stage  # the stage owns the map
@@ -100,7 +119,7 @@ def briefing(ctx, rel, g=None):
         gen.setdefault(n, []).append(y)
     lines += [f"generated from this by {n}: {', '.join(ys)}; regenerate them in the same change" for n, ys in gen.items()]
     lines += _reuse(ctx, g, rel, callers)
-    lines += [f"decision {decide.line(d)}" for d in decisions[-4:]]
+    lines += [f"decision {dec.line(d)}" for d in decisions[-4:]]
     # About 4 characters per token keeps the briefing inside its budget without a tokenizer; the ruling lines sit outside it.
     return "\n".join(_rulings(rel, rulings) + ["\n".join(lines)[: ctx.cfg["budgets"]["brief_tokens"] * 4]])
 
@@ -119,7 +138,7 @@ def _rulings(rel, rulings):
     out = []
     for _, d in ranked[:6]:
         text = " ".join(d["text"].split())
-        out.append(f"{d['id']}: {text if len(text) <= 400 else decide.first_sentence(text, 400)} {decide.by(d)}")
+        out.append(f"{d['id']}: {text if len(text) <= 400 else dec.first_sentence(text, 400)} {dec.by(d)}")
     if len(ranked) > 6:
         out.append(f"{len(ranked) - 6} more ruling{'s' * (len(ranked) > 7)} govern{'s' * (len(ranked) == 7)} {rel}")
     return [f"RULES for {rel} (follow these; ade decide --show dN for the full text):"] + out
@@ -198,6 +217,16 @@ def _first(ctx, data, rel):
     return briefing(ctx, rel)
 
 
+_FLIGHT = re.compile(r"(\bnohup\b|\bsetsid\b)?[^;&|\n]*?(?:\bade|bin/ade|-m ade)\s+(?:loop|conduct)\b([^;|\n]*?)(?=&&|;|\|\||\n|$)")
+_DETACHED = ("Context, not a ruling: this flight is started detached, so its finish will wake nobody. Run it as a "
+             "background task the harness tracks (Claude Code's background Bash, or the equivalent in Codex, OpenCode or Pi).")
+
+
+def _detached(command):
+    # True when `ade loop` or `ade conduct` runs under nohup or setsid, or is followed by a lone `&` (not `&&`, `>&`, `&>`).
+    return any(m.group(1) or re.search(r"(?<![&>|])&(?![&>])", m.group(2)) for m in _FLIGHT.finditer(command))
+
+
 def _bash(ctx, data, cwd, top):
     branch = git(top, "rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
     command, here = _command(data), str(Path(cwd).resolve())
@@ -205,6 +234,8 @@ def _bash(ctx, data, cwd, top):
     if _patched(data):  # a Bash `apply_patch <<` envelope: the Edit check (protected paths, briefing)
         return _edit(ctx, data, cwd, top)
     texts = [t for t in (_first(ctx, data, rel) for rel in guard.writes(ctx.cfg, command, str(top), here)) if t]
+    if _detached(command):
+        texts.append(_DETACHED)
     if texts:
         _say("PreToolUse", additionalContext="\n\n".join(texts))
 
@@ -356,10 +387,37 @@ def _grep(ctx, data, cwd, top):
          + "\n".join(lines)[: ctx.cfg["budgets"]["brief_tokens"] * 4])
 
 
+def _nudge(ctx, data):
+    # A pilot with cards due and nothing bounded to wake it is told once to arm a tracked timed wait; never a lane, never a block.
+    wake = ctx.cfg.get("watch", {}).get("wake")
+    tasks, crons = data.get("background_tasks"), data.get("session_crons")
+    if not wake or (os.environ.get("ADE_ROLE") or "pilot") != "pilot" or data.get("stop_hook_active") \
+            or not isinstance(tasks, list) or not isinstance(crons, list) or crons:
+        return
+    if any(re.search(r"\bade wait\b", str(t.get("command") if isinstance(t, dict) else t)) for t in tasks):
+        return
+    from ade.verbs import conduct
+    flying = conduct.flying(ctx)
+    if not flying and not any(c["status"] not in ("landed", "closed") and not conduct.waiting(ctx, c)
+                              for c in records.merged(ctx, "card").values()):
+        return
+    _say("Stop", additionalContext=("" if flying else "Run `ade conduct`, then ") + f"arm `ade wait time {wake}` as a "
+         "tracked background task, so the session is woken while cards are due.")
+
+
 def _turn_end(ctx, data, cwd, top):
+    _nudge(ctx, data)
     # What the turn ends waiting on, from the journal: a judgement stop waits on a person, any other stop on a machine.
     last = (records.read(ctx, "journal") or [None])[-1]
     if not last or last["outcome"] not in ("wait", "needs-judgement"):
+        # Nothing in flight: the Stop event lists no background task and no session schedule, so nothing will wake the session.
+        if all(isinstance(data.get(k), list) and not data[k] for k in ("background_tasks", "session_crons")) \
+                and any(c["status"] == "open" for c in records.merged(ctx, "card").values()):
+            hold = {"session": data.get("session_id", "none"), "card": None, "kind": "nothing",
+                    "waits_on": "no background task or session schedule is set"}
+            held = [h for h in records.read(ctx, "hold") if h["session"] == hold["session"]]
+            if not held or {k: held[-1].get(k) for k in hold} != hold:
+                records.append(ctx, "hold", hold)
         return
     kind = "person" if last["outcome"] == "needs-judgement" else "machine"
     hold = {"session": data.get("session_id", "none"), "card": last["card"], "waits_on": last["next"], "kind": kind}
@@ -390,9 +448,9 @@ def _start(ctx, data, cwd, top):
             body += "\n\n## " + sec
     week = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
     recent = sorted((d for d in records.merged(ctx, "decision").values() if d.get("kind") == "question"
-                     and d.get("answerer") != "agent" and d.get("by") == "agent" and d.get("at", "") >= week),
+                     and d.get("answerer") != "agent" and "answer" in d and d.get("by") != "person" and d.get("at", "") >= week),
                     key=lambda d: d["at"], reverse=True)
-    body += "".join(f"\n{d['id']}: answered by an agent, a question meant for a person" for d in recent[:3])
+    body += "".join(f"\n{d['id']}: answered by {'an agent' if d.get('by') == 'agent' else 'unknown (ADE could not tell who)'}, a question meant for a person" for d in recent[:3])
     kit = ctx.state / "kit.json"
     try:
         made = json.loads(host.read(kit))["kit"] if kit.is_file() else None
@@ -422,6 +480,9 @@ def run(args, cwd):
         return 0
     if not isinstance(data, dict):
         return 0
+    if "toolCall" in data or "conversationId" in data:
+        _AGY.append(1)
+        data = _agy(data)
     cwd = data.get("cwd") or cwd
     try:
         top = config.toplevel(cwd)
@@ -450,8 +511,11 @@ def run(args, cwd):
         HANDLERS[args.name](ctx, data, cwd, top)
     except Refusal as r:
         if args.name in ("brief", "bash", "read"):
-            _say("PreToolUse", permissionDecision="deny",
-                 permissionDecisionReason=(_NOTE.pop() + "\n" if _NOTE else "") + r.render())
+            why = (_NOTE.pop() + "\n" if _NOTE else "") + r.render()
+            if _AGY:
+                print(json.dumps({"decision": "deny", "reason": why}))
+            else:
+                _say("PreToolUse", permissionDecision="deny", permissionDecisionReason=why)
         records.fired(ctx, r)  # after the deny, so the guard holds whatever the row does
     if _NOTE:
         _say("PreToolUse", additionalContext="")

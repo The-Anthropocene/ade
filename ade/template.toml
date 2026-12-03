@@ -101,6 +101,7 @@ cures = { "ade.toml" = "ade.toml is protected: you may run `ade parts set` (and 
 #: Which changes wait for a person's answer before they land.
 [land]
 ask = []  # globs: a lane changing one of these lands only after `ade decide --answer <id> land`; that question has no default
+github_approval = false  # a project turns this on only once a person decides a review from their own GitHub account is their word; under [git] push = "pr" with gh, a held card's PR is then pushed and opened, and an APPROVED review by another human account answers its land question (never a protected path). The account ADE pushes with must not be one a person reviews with
 strays = "warn"  # files outside the card's paths: "off" | "warn"
 
 #: The size limits that keep the kit and its briefings small.
@@ -189,6 +190,24 @@ timeout = 1800
 stall = 900  # Pi --mode json streams events as it goes, so a log-growth stall bound works; 900 s matches opencode's
 sandbox = "os"
 
+#: How ADE starts Grok Build for a role, reading its single JSON reply for the answer and usage.
+[providers.grok]
+# Grok Build CLI 1.0.92; its config home is GROK_HOME. With no key set (XAI_API_KEY), the plan sign-in (`grok login`) is used.
+# Untrusted folder: grok -p skips hooks, skill, AGENTS.md and MCP; your opt-in is `export GROK_FOLDER_TRUST=0` in ade's shell, or "--trust" in cmd (adds a row to $GROK_HOME/trusted_folders.toml per lane).
+# Claude compat is on by default, so lanes inherit ~/.claude skills, hooks, plugins and MCP unless [compat.claude] in $GROK_HOME/config.toml turns them off. The model id is a `grok models` name such as grok-4.7 (grok-4.7-build is only the served name telemetry records).
+cmd = ["grok", "-p", "{prompt}", "--output-format", "json", "-m", "{model}", "--permission-mode", "{mode}"]
+timeout = 1800
+stall = 0  # grok's json reply prints only at the end, so a log-growth bound would cut a healthy call
+
+#: How ADE starts Antigravity CLI (agy) for a role, reading its single JSON reply for the answer and usage.
+[providers.agy]
+# Antigravity CLI 1.5.23. Auth: Google sign-in (no key), or GEMINI_API_KEY, which agy reads only with modelProvider gemini in ~/.gemini/antigravity-cli/settings.json (ADE never writes ~/.gemini).
+# Print mode: the default mode runs commands but auto-denies file writes, --mode accept-edits auto-denies commands, --mode auto is not on every account; a denied tool still exits 0 with status SUCCESS, an empty response and "auto-denied" on stderr (ADE counts an empty response as a failed call).
+# --settings adds an allow rule for this call only (never saved), so a lane can run commands and write files; ADE never passes --dangerously-skip-permissions. The model is an `agy models` slug (gemini-4-neon-low|medium|high|xhigh); --effort low..max comes from [roles.<role>] effort.
+cmd = ["agy", "-p", "{prompt}", "--output-format", "json", "--model", "{model}", "--settings", '{"permissions":{"allow":["command(*)","write_file(*)"]}}']
+timeout = 1800
+stall = 0  # agy's json reply prints only at the end, so a log-growth bound would cut a healthy call
+
 #: How a lane's diff is reviewed, and by which engine.
 [review]
 # true: the first review of a day starts one parent session that reads CHARTER.md and ARCHITECTURE.md, and each review
@@ -225,6 +244,10 @@ accept = 0
 [watch]
 # Minutes a lane log may stay silent before the watcher reads it as stalled (`ade wait --lane`, `ade watch`).
 stall = 10
+# wake = "45m"
+# A pilot's turn end tells it, once, to arm `ade wait time <wake>` as a tracked background task when cards are due and no
+# `ade wait` or session schedule will wake it (the host stops an idle session after an hour). Stop's additionalContext
+# continues the conversation one time, guarded by stop_hook_active; that continuation is the point. Never a lane, never a block.
 
 #: How long output is stored and how much of it is shown in full or as a short excerpt.
 [q]
@@ -273,12 +296,12 @@ plan_price = { max20x = 200, max5x = 100, pro = 20 }
 # Path from the repo root to your own meter model (same shape as ade/meter.json); replaces the kit copy when set.
 # meter_model = "meter.json"
 
-# The roster: one source for .claude/agents/ade-<role>.md and AGENTS.md. Claude takes family aliases (opus, sonnet); model ids go verbatim to the CLI, so gpt-6.1-sol is a fixed id, not a "latest" alias.
+# The roster: one source for .claude/agents/ade-<role>.md and AGENTS.md. Claude takes family aliases (opus, sonnet); model ids go verbatim to the CLI, so gpt-6.2-sol is a fixed id, not a "latest" alias.
 #: The pilot role: who flies the board, which engine and model it uses and what it may touch.
 [roles.pilot]
 provider = "claude"
 what = "Flies the board: picks cards, answers needs-judgement stops, decides, lands. Asks a person only through `ade decide --ask`, with a recommendation, a default and a deadline, so silence never stalls the board."
-models = { claude = "opus", codex = "gpt-6.1-sol", opencode = "openrouter/deepseek/deepseek-v4.1-flash", pi = "ollama/qwen3-coder" }
+models = { claude = "opus", codex = "gpt-6.2-sol", opencode = "openrouter/deepseek/deepseek-v4.1-flash", pi = "ollama/qwen3-coder", grok = "grok-4.7", agy = "gemini-4-neon-medium" }
 # effort = { claude = "high", codex = "high", opencode = "high" }  # optional reasoning effort per engine; claude: low|medium|high|xhigh|max, codex: low|medium|high|xhigh, opencode: the model's variant names; unset: codex takes [providers.codex] default_effort, claude and opencode fall to the engine's own user config
 tools = "Read, Grep, Glob, Bash"
 
@@ -286,7 +309,7 @@ tools = "Read, Grep, Glob, Bash"
 [roles.builder]
 provider = "claude"
 what = "Builds one card in its lane: the smallest change that meets the card's done line."
-models = { claude = "sonnet", codex = "gpt-6.1-sol", opencode = "openrouter/deepseek/deepseek-v4.1-flash", pi = "ollama/qwen3-coder" }
+models = { claude = "sonnet", codex = "gpt-6.2-sol", opencode = "openrouter/deepseek/deepseek-v4.1-flash", pi = "ollama/qwen3-coder", grok = "grok-4.7", agy = "gemini-4-neon-medium" }
 # effort = { claude = "high", codex = "high", opencode = "high" }  # optional reasoning effort per engine; claude: low|medium|high|xhigh|max, codex: low|medium|high|xhigh, opencode: the model's variant names; unset: codex takes [providers.codex] default_effort, claude and opencode fall to the engine's own user config
 tools = "Read, Edit, Write, Grep, Glob, Bash"
 # system_prompt = "roles/builder.system.md"  # any role; optional repo-relative file added to Claude Code's system prompt (codex and opencode: put at the top of the prompt); a missing file refuses
@@ -296,8 +319,9 @@ tools = "Read, Edit, Write, Grep, Glob, Bash"
 [roles.reviewer]
 provider = "claude"
 what = "Reviews one lane diff; answers APPROVE on the first line, or returns a patch."
-models = { claude = "sonnet", codex = "gpt-6.1-sol", opencode = "openrouter/deepseek/deepseek-v4.1-flash", pi = "ollama/qwen3-coder" }
-args = { opencode = ["--agent", "plan"] }  # any role: extra argv per engine; opencode's plan agent denies edits, so a reviewer returns its patch as text (a local-model reviewer edited files and still said APPROVE)
+models = { claude = "sonnet", codex = "gpt-6.2-sol", opencode = "openrouter/deepseek/deepseek-v4.1-flash", pi = "ollama/qwen3-coder", grok = "grok-4.7", agy = "gemini-4-neon-medium" }
+# agy 1.5.23 probe, 3 Dec 2026 (gemini-4-neon-medium): with --mode plan, alone or with ADE's --settings allow rule, agy -p exits 0 with status SUCCESS, returns the patch as a fenced diff and never edits the tree, even when told to edit now. It may answer with only a planning sentence: read that as a comment, not APPROVE. Plan mode stores plan files under ~/.gemini/antigravity-cli/brain/, not the repo or your settings.
+args = { opencode = ["--agent", "plan"], agy = ["--mode", "plan"] }  # any role: extra argv per engine; opencode's plan agent denies edits, so a reviewer returns its patch as text (a local-model reviewer edited files and still said APPROVE)
 # effort = { claude = "high", codex = "high", opencode = "high" }  # optional reasoning effort per engine; claude: low|medium|high|xhigh|max, codex: low|medium|high|xhigh, opencode: the model's variant names; unset: codex takes [providers.codex] default_effort, claude and opencode fall to the engine's own user config
 tools = "Read, Grep, Glob"
 # Profiles (none ship): voice, models, effort, args merged over the role for a card that uses one; `ade card add --profile NAME` picks it, else the first [profiles] select glob matching a card path. e.g.:

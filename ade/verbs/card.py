@@ -1,21 +1,42 @@
 # id: ade.verbs.card
-# what: add, list, show, hold, close, snooze and re-path cards; a card needs paths and a done line, and a recurring one opens again every N days
-# cmd: ade card add TITLE --path GLOB --done TEXT [--every DAYS] [--proof CMD] [--hold REASON] [--profile NAME] [--why TEXT] | ade card draft SENTENCE | ade card list [--free] | ade card show ID | ade card hold ID REASON | ade card close ID --why TEXT | ade card snooze ID --until DATE|Nd | ade card paths ID --path GLOB [--path GLOB ...] [--add]
+# what: add, list, show, hold, close (a landed card only when its PR closed unmerged), snooze, re-path and edit the text of cards; a card needs paths and a done line, and a recurring one opens again every N days
+# cmd: ade card add TITLE --path GLOB --done TEXT [--every DAYS] [--proof CMD] [--hold REASON] [--profile NAME] [--why TEXT] | ade card draft SENTENCE | ade card list [--free] | ade card show ID | ade card hold ID REASON | ade card close ID --why TEXT | ade card snooze ID --until DATE|Nd | ade card paths ID --path GLOB [--path GLOB ...] [--add] | ade card edit ID [--title T] [--done D] [--why W]
 # reads: .ade/records.jsonl, ade.toml [roles.<role>.profiles] (the names --profile may take)
 # writes: .ade/records.jsonl (card rows; a held card also gets its park question)
+import json
 import re
+import shutil
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
-from ade import config, graph, providers, q, records, stages
+from ade import config, decisions, graph, providers, q, records, stages
+from ade.decisions import when, who
 from ade.gitx import git
 from ade.refuse import refuse
 from ade.verbs import conduct
 from ade.verbs import decide
-from ade.verbs.decide import when, who
 
 DONE_HELP = ("when it is finished, and the proof: usually a command's output, a page, a figure or a runtime log "
              "(a rehearsal line counts); keep a test only for a lasting hazard")
+
+
+def _pr_closed(ctx, cid, bad=None):
+    """PR closed unmerged: [git] push = "pr", gh on PATH and the REST list `gh api` of its PR (no GraphQL) shows it closed, merged_at null."""
+    gh = shutil.which("gh")
+    if not gh or ctx.cfg["git"]["push"] != "pr":
+        return False
+    r = subprocess.run([gh, "api", f"repos/{{owner}}/{{repo}}/pulls?head={{owner}}:ade/{cid}&state=all"], cwd=ctx.root, capture_output=True, text=True, encoding="utf-8")
+    try:
+        if not r.returncode:
+            prs = json.loads(r.stdout)
+            return bool(prs) and all(p["state"] == "closed" and not p["merged_at"] for p in prs)
+        err = (r.stderr.strip() or r.stdout.strip() or f"exit {r.returncode}").splitlines()[0]
+    except (ValueError, AttributeError, KeyError, TypeError):
+        err = "unreadable output"
+    if bad is not None:
+        bad.append(err)
+    return False
 
 
 def add(p):
@@ -52,6 +73,11 @@ def add(p):
     pa.add_argument("id")
     pa.add_argument("--path", action="append", required=True, help="path or glob the card touches (repeatable)")
     pa.add_argument("--add", action="store_true", help="join the given paths to the card's existing ones instead of replacing them")
+    e = sub.add_parser("edit", help="change an open card's title, done line or why; paths and status stay")
+    e.add_argument("id")
+    e.add_argument("--title")
+    e.add_argument("--done", help=DONE_HELP)
+    e.add_argument("--why", help="the need, the choice made and what was turned down")
     z = sub.add_parser("snooze", help="rest a recurring card until a date; it opens again by itself then")
     z.add_argument("id")
     z.add_argument("--until", required=True, help="YYYY-MM-DD, or Nd")
@@ -118,7 +144,7 @@ def _next(ctx, c):
     """One line of hops from records at read time: open questions, last q handles, the branch; at most 8."""
     hops = [f"{d['id']} {d['text'][:60]} (ade decide --answer {d['id']} ...)"
             for d in records.merged(ctx, "decision").values()
-            if d.get("card") == c["id"] and d.get("kind") == "question" and decide.state(d) == "open"]
+            if d.get("card") == c["id"] and d.get("kind") == "question" and decisions.state(d) == "open"]
     with q._use(ctx) as con:
         hops += [f"q{i} {cmd[:40] or 'output'}" for i, cmd in
                  con.execute("SELECT id, cmd FROM outputs WHERE card = ? ORDER BY id DESC LIMIT 8", (c["id"],))]
@@ -136,8 +162,7 @@ def _warn_paths(ctx, paths):
 
 
 def _hold(ctx, c, reason):
-    from . import decide
-    if (open_q := next((d for d in decide.queue(ctx) if d.get("card") == c["id"]), None)):
+    if (open_q := next((d for d in decisions.queue(ctx) if d.get("card") == c["id"]), None)):
         print(f"{c['id']}  already held; release: ade decide --answer {open_q['id']} retry")
         return
     held = records.append(ctx, "decision", {"text": f"{c['id']} held: {reason}", "paths": c["paths"],
@@ -147,6 +172,8 @@ def _hold(ctx, c, reason):
 
 def run(args, cwd):
     ctx = config.load(cwd)
+    if args.action in ("add", "paths"):  # ./src/x.py and .\src\x.py are stored as src/x.py
+        args.path = [re.sub(r"^(\./)+", "", p.replace("\\", "/")) or p for p in args.path]
     if args.action == "draft":
         return draft(ctx, args.sentence)
     if args.action == "add":
@@ -156,6 +183,10 @@ def run(args, cwd):
                    f"use one of: {', '.join(names)}" if names else "define [roles.<role>.profiles.<name>] in ade.toml first")
         _sync(ctx)
         _warn_paths(ctx, args.path)
+        same = next((c for c in records.merged(ctx, "card").values()
+                     if c.get("status") == "open" and c.get("title", "").strip().lower() == args.title.strip().lower()), None)
+        if same:
+            print(f"warning: {same['id']} is open with the same title; close one with ade card close if this is a repeat", file=sys.stderr)
         every = {"every": args.every} if args.every else {}
         every |= {"proofs": args.proof} if args.proof else {}
         every |= {"profile": args.profile} if args.profile else {}
@@ -183,8 +214,11 @@ def run(args, cwd):
         _hold(ctx, c, args.reason)
     elif args.action == "close":
         c = stages.card(ctx, args.id, theirs=True)
-        if c["status"] == "landed" and not c.get("every"):
-            refuse("card.close", f"{c['id']} is landed, so there is nothing to close", f"ade card show {c['id']}")
+        if c["status"] == "landed" and not c.get("every") and not _pr_closed(ctx, c["id"], bad := []):
+            nogh = ctx.cfg["git"]["push"] == "pr" and not shutil.which("gh")
+            refuse("card.close", f"{c['id']} is landed, so there is nothing to close",
+                   "install gh: a landed card closes only when its PR closed unmerged" if nogh
+                   else f"gh could not read the PR state ({bad[0]}); fix gh, then rerun" if bad else f"ade card show {c['id']}")
         records.append(ctx, "card", {"id": c["id"], "status": "closed", "closed_why": args.why,
                                      "closed_by": who(), "retired": True, "closed_at": records.today().isoformat()})
         decide.drop_lane(ctx, c["id"])
@@ -197,6 +231,16 @@ def run(args, cwd):
         paths = list(dict.fromkeys([*c["paths"], *args.path] if args.add else args.path))
         records.append(ctx, "card", {"id": c["id"], "paths": paths})
         print(f"{c['id']} paths: {', '.join(paths)}")
+    elif args.action == "edit":
+        c = stages.card(ctx, args.id, theirs=True)
+        new = {k: v for k in ("title", "done", "why") if (v := getattr(args, k)) is not None}
+        if c["status"] in ("landed", "closed") or not new:
+            refuse("card.close", f"{c['id']} is {c['status']}, so its text is not edited" if c["status"] in ("landed", "closed")
+                   else "no --title, --done or --why was given",
+                   f"ade card show {c['id']}" if c["status"] in ("landed", "closed")
+                   else f"ade card edit {c['id']} --title TEXT, --done TEXT or --why TEXT")
+        records.append(ctx, "card", {"id": c["id"], **new})
+        print(f"{c['id']} edited: {', '.join(new)}")
     elif args.action == "snooze":
         c, until = stages.card(ctx, args.id, theirs=True), when(args.until)
         if not c.get("every") or until <= records.today():
@@ -207,7 +251,7 @@ def run(args, cwd):
     elif args.action == "list":
         cards = list(records.merged(ctx, "card").values())
         if args.free:
-            cards = conduct.free(ctx, cards, conduct.flying(ctx))
+            cards = conduct.free(ctx, [c for c in cards if not conduct.waiting(ctx, c)], conduct.flying(ctx))  # as conduct does: a held card reserves no reach
         for c in cards:
             drifted = c["status"] != "landed" and stages.drift(ctx, c)
             rest = f"  (every {c['every']}d, due {c['due']})" if c.get("every") and c.get("due") else ""

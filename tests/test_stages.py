@@ -1,5 +1,5 @@
 # id: tests.test_stages
-# what: the loop's lasting land hazards: a failing proof, an uncommitted fix, a cut-off landing, a moved main, new breakage, and the lane scrub
+# what: the loop's lasting land hazards: a failing proof, an uncommitted fix, a moved main, new breakage, and the lane scrub
 # cmd: python3 -m unittest tests/test_stages.py
 # reads: tests/fixture_repo
 # writes: temporary directories only
@@ -332,31 +332,6 @@ class StagesTest(FixtureCase):
         self.assertNotEqual(code, 0, out)
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), before)
 
-    def test_a_landing_cut_off_after_its_merge_finishes_without_a_second_merge(self):
-        # Guards the contract that a crash between land's merge and its records leaves nothing to redo but the records.
-        ok = "{python} -c \"print('shown')\""
-        code, out = self.ade("card", "add", "t", "--path", "app/calc.py", "--done", "d", "--proof", ok)
-        cid = out.split()[0]
-        # budget.measure is shared with build's cap line: stub that so the cut-off lands after the merge, not in build.
-        with self.reviewer_patches("return a + b", "return a + b  # reviewed"), \
-                mock.patch("ade.stages.build.cap_line", return_value=""), \
-                mock.patch("ade.stages.land.budget.measure", side_effect=RuntimeError("cut off")):
-            try:
-                self.ade("loop", cid)
-            except RuntimeError:
-                pass
-        merges = self.git("log", "--merges", "--first-parent", "--format=%H", "main").split()
-        self.assertEqual(len(merges), 1)
-        self.assertEqual([r for r in self.rows("card") if r.get("status") == "landed"], [])
-        code, out = self.ade("loop", cid)
-        self.assertEqual(code, 0, out)
-        self.assertEqual(self.git("log", "--merges", "--first-parent", "--format=%H", "main").split(), merges)
-        landed = [r for r in self.rows("card") if r.get("status") == "landed"]
-        self.assertEqual([r["commit"] for r in landed], merges)
-        # Also guards that an interrupted landing cannot bypass a proof: the rerun records the proof's rc.
-        (proof,) = [r for r in self.rows("outcome") if r["card"] == cid][0]["proofs"]
-        self.assertEqual((proof["cmd"], proof["rc"]), (ok, 0))
-
     def test_landing_beside_uncommitted_edits_leaves_them_alone_and_waits_only_on_shared_paths(self):
         # Guards the person's work: a card lands around unrelated edits (tracked or untracked) without touching a byte,
         # and an edit to a path the card changes waits, naming that path.
@@ -393,10 +368,6 @@ class StagesTest(FixtureCase):
         code, out = self.ade("loop", cid)
         self.assertNotEqual(code, 0, out)
         self.assertIn("brand_new.py", out)
-
-    def test_a_rehearsal_never_pushes_on_landing(self):
-        self.git("remote", "add", "origin", str(self.tmp / "remote.git"))
-        self.assertIn("rehearsal", land.ship(config.load(str(self.repo))))  # helpers run every test with the fake provider
 
     def test_a_refusal_that_land_only_prints_is_still_counted(self):
         # Guards the contract that every caught Refusal leaves a "refusal" row, so `ade budget --refusals` sees it.

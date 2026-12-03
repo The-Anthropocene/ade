@@ -37,7 +37,11 @@ def imports(name, text, state):
                     continue
                 for base in ("", posixpath.dirname(name)):
                     p = posixpath.normpath(posixpath.join(base, w))
-                    if p.split("/")[0] != ".." and p != name and (state / p).is_file():
+                    try:
+                        hit = p.split("/")[0] != ".." and p != name and (state / p).is_file()
+                    except OSError:  # a word longer than a file name is no file
+                        hit = False
+                    if hit:
                         deps.add(p)
                         break
     return deps

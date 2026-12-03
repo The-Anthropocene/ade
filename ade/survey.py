@@ -1,7 +1,7 @@
 # id: ade.survey
 # what: read an existing repo's quirks at first init (trunk, mirror refspecs, CI and deploy triggers, deps, typecheck) and pick safe ade.toml values
 # cmd: -
-# reads: git config and refs, .github/workflows/*.yml, package.json, .gitignore'd dependency folders
+# reads: git config and refs, .github/workflows/*.yml, package.json, yarn.lock, .yarnrc.yml, .gitignore'd dependency folders
 # writes: -
 import json
 import re
@@ -13,6 +13,8 @@ from ade.gitx import git
 DEPLOY = re.compile(r"wrangler\s+(pages\s+)?(deploy|publish)|vercel\s+(deploy|--prod)|netlify\s+deploy|firebase\s+deploy"
                     r"|fly\s+deploy|gh-pages|aws\s+s3\s+sync|kubectl\s+apply|terraform\s+apply|heroku|npm\s+run\s+deploy",
                     re.I)
+LOCKS = [("package-lock.json", "npm ci"), ("pnpm-lock.yaml", "pnpm install --frozen-lockfile"),
+         ("yarn.lock", "yarn install --frozen-lockfile")]
 DEPS = ["node_modules", ".venv", "venv", "vendor"]
 
 
@@ -81,13 +83,29 @@ def survey(root, remote="origin"):
         say.append(f"note: no workflow in .github/workflows runs on a push to {here}, so CI will not see landings"
                    + ("; a mirrored push starts no workflow on GitHub, so add it to CI's push branches" if mirrors else ""))
     pkg = root / "package.json"
-    scripts = json.loads(host.read(pkg)).get("scripts", {}) if pkg.is_file() else {}
+    scripts = {}
+    pm = ""
+    has_deps = True  # an unreadable package.json is assumed to have some
+    if pkg.is_file():
+        try:  # a leading BOM is accepted; a file that is not JSON has no scripts
+            data = json.loads(host.read(pkg).lstrip(chr(0xFEFF)))
+            scripts = data.get("scripts", {}) if isinstance(data, dict) else {}
+            pm = str(data.get("packageManager", "")) if isinstance(data, dict) else ""
+            has_deps = isinstance(data, dict) and any(
+                data.get(k) for k in ("dependencies", "devDependencies"))
+        except (ValueError, OSError):
+            pass
     share = [d for d in DEPS if (d != "node_modules" or pkg.is_file()) and _ignored(root, d)]
     if share:
         pick["share"] = share
         say.append(f"deps: lanes link {', '.join(share)} from this checkout")
-    if pkg.is_file() and not (root / "node_modules").exists():
-        say.append("note: package.json but no node_modules; install once here (npm ci), lanes link it")
+    if pkg.is_file() and has_deps and not (root / "node_modules").exists():
+        cmd = next((c for f, c in LOCKS if (root / f).is_file()), "npm install")
+        if cmd.startswith("yarn") and (  # berry (Yarn 2+) rejects --frozen-lockfile; local files only
+                (root / ".yarnrc.yml").is_file() or re.match(r"yarn@(?![01]\.)\d", pm)
+                or re.search(r"^__metadata:", host.read(root / "yarn.lock", errors="replace"), re.M)):
+            cmd = "yarn install --immutable"
+        say.append(f"note: package.json but no node_modules; install once here ({cmd}), lanes link it")
     if "typecheck" in scripts:
         pick["always"] = ["npm run typecheck"]
         say.append("tests: `npm run typecheck` runs before every code change's tests")

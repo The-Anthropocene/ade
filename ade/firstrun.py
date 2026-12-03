@@ -14,7 +14,7 @@ from ade import host, parts
 from ade.refuse import refuse
 
 TEMPLATE = Path(__file__).with_name("template.toml")  # config.py cannot be imported here: it imports telemetry, which imports this
-ENGINES = ("claude", "codex", "opencode", "pi")
+ENGINES = ("claude", "codex", "opencode", "pi", "grok", "agy")
 
 
 def config_dir():
@@ -46,30 +46,52 @@ def is_root():
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
-def with_defaults(toml):
+def with_defaults(toml, kept=()):
     """A first ade.toml's text started from the machine defaults' parts; unchanged when there are none."""
     got = machine_parts()
     toml = toml if got is None else parts.rewrite(toml, *got)
     if is_root():
         print('lane_mode = "auto": running as root, Claude Code refuses bypassPermissions; auto lets lanes run any routine command and refuses risky ones')
         toml = toml.replace('lane_mode = "bypassPermissions"', 'lane_mode = "auto"', 1)
-    return chosen(toml)
+    return chosen(engine_roles(toml), kept)
+
+
+def engine_roles(toml):
+    """Prints each engine as found or not on PATH; with no claude, the three roles take the first found of codex, opencode, pi, grok. Never prompts."""
+    have = [n for n in ENGINES if shutil.which(n)]
+    print("engines on PATH: " + ", ".join(f"{n} {'found' if n in have else 'not found'}" for n in ENGINES))
+    if "claude" in have:
+        return toml
+    if not have:
+        print("no engine found, so the roles stay claude: put your engine's command on PATH in this shell, then set "
+              "`[roles.<role>] provider` in ade.toml to it (pilot, builder, reviewer)")
+        return toml
+    print(f"claude not found: pilot, builder and reviewer use {have[0]}; `[roles.<role>] provider` in ade.toml changes it")
+    for role in ("pilot", "builder", "reviewer"):
+        toml = toml.replace(f'[roles.{role}]\nprovider = "claude"', f'[roles.{role}]\nprovider = "{have[0]}"', 1)
+    return toml
 
 
 HEADER = ("# ade.toml holds only what `ade init` chose for this project. Every other key takes the kit's default;\n"
           "# `ade config` shows every key and what it does. Add a key here to change it.\n")
 
 
-def chosen(toml):
-    """A first ade.toml: the header and the keys of TOML that differ from the kit template, which config.load_at layers underneath."""
+def chosen(toml, kept=()):
+    """A first ade.toml: the header and the keys of TOML that differ from the kit template, which config.load_at layers underneath.
+    kept: (kind, rule) pairs from the repo's own .claude/settings.json, carried into [permissions.allow] or [permissions.deny]."""
     def walk(mine, base, path):
         flat = [(k, v) for k, v in mine.items() if not isinstance(v, dict) and base.get(k) != v]
+        if path[:1] == ["permissions"] and len(path) == 2:  # rule names hold spaces and parentheses: quote the key
+            flat = [(json.dumps(k), v) for k, v in flat]
         subs = [(k, v) for k, v in mine.items() if isinstance(v, dict)]
         out = ([f"[{'.'.join(path)}]"] + [f"{k} = {json.dumps(v)}" for k, v in flat] + [""]) if flat and path else []
         for k, v in subs:
             out += walk(v, base.get(k, {}), path + [k])
         return out
-    body = walk(tomllib.loads(toml), tomllib.loads(host.read(TEMPLATE)), [])
+    mine = tomllib.loads(toml)
+    for kind, rule in kept:
+        mine["permissions"][kind][rule] = "kept from .claude/settings.json"
+    body = walk(mine, tomllib.loads(host.read(TEMPLATE)), [])
     return HEADER + "\n" + "\n".join(body).rstrip() + "\n"
 
 

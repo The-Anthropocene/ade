@@ -6,7 +6,7 @@
 import json
 import os
 
-from ade import config, records, wait
+from ade import config, decisions, records, wait
 from ade.verbs import card, cockpit, decide, handover, land, loop  # noqa: F401  (imported so the graph records coverage)
 from tests.helpers import FixtureCase
 
@@ -51,7 +51,7 @@ class LoopTest(FixtureCase):
             records.append(ctx, "decision", {"text": f"Ruling {i} first. Then a long second sentence " * 3,
                                              "paths": paths, "kind": "ruling"}, prefix="d")
         rows = records.merged(ctx, "decision").values()
-        full = sum(len(f"- {decide.line(d)}\n") for d in rows if not d["paths"]) // 4
+        full = sum(len(f"- {decisions.line(d)}\n") for d in rows if not d["paths"]) // 4
         # Room for the board, the path-free rulings and the bound rulings' quarter; too little for every bound one.
         ctx.cfg["budgets"]["handover_tokens"] = 2 * (base + full)
         body = handover.text(ctx, "builder")

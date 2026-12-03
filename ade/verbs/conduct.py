@@ -10,10 +10,10 @@ import shlex
 import time
 from datetime import timedelta
 
-from ade import cli, config, graph, display, parts, providers, records, route, stages, telemetry, wait
+from ade import cli, config, decisions, graph, display, parts, providers, records, route, stages, telemetry, wait
 from ade.gitx import git
 from ade.refuse import Refusal, refuse
-from ade.verbs import decide, loop, session, telemetry as flights
+from ade.verbs import loop, session, telemetry as flights
 
 _CODE = re.compile(r"^\[([\w.-]+)\]")
 
@@ -68,9 +68,9 @@ def _now(ctx, c):
 def _park(ctx, c, stop, why, deadline=None):
     records.append(ctx, "hold", {"session": "conduct", "card": c["id"], "waits_on": stop["next"] if stop else why,
                                  "kind": "person"})
-    # The deadline is today unless given: decide.state defaults a question the day after its deadline, so the next
+    # The deadline is today unless given: decisions.state defaults a question the day after its deadline, so the next
     # day's run retries it (an over-share park passes the reset's eve, so it flies again on the reset day).
-    decide.park(ctx, f"{c['id']} parked: {why}", {"paths": c["paths"], "kind": "question", "rec": "retry",
+    decisions.park(ctx, f"{c['id']} parked: {why}", {"paths": c["paths"], "kind": "question", "rec": "retry",
                  "default": "retry", "deadline": deadline or records.today().isoformat(), "card": c["id"]})
     print(f"parked {c['id']}: {why}" + (f"\n  next: {stop['next']}" if stop and stop.get("next") else ""))
     return "parked"
@@ -83,7 +83,7 @@ def holding(ctx, c):
     if lq and not (lq[0].get("answer", "").lower().startswith("land") or stages.land.rework_note(lq[0]) is not None):
         return lq[0]  # open, or answered anything else (a bare 'rework', 'retry'): the card stays down
     qs = lq or qs  # the land wait's park is moot once a person said land or rework
-    return qs[-1] if qs and decide.state(qs[-1]) == "open" else None  # any answer, or the default applying, releases the card
+    return qs[-1] if qs and decisions.state(qs[-1]) == "open" else None  # any answer, or the default applying, releases the card
 
 
 def waiting(ctx, c):
@@ -189,6 +189,13 @@ def _answers(ctx, cid):
     return {k for k, d in records.merged(ctx, "decision").items() if d.get("card") == cid and d.get("answer")}
 
 
+def _again(ctx, c, tried):
+    # A card tried in an earlier round flies again once it is no longer waiting and has an answer it has not flown with.
+    if c["id"] not in tried or waiting(ctx, c):
+        return False
+    return bool(_answers(ctx, c["id"]) - _ANSWERED.get(c["id"], set()))
+
+
 def lanes(ctx, ids, n, tried=None):
     """Keep up to n cards flying, each as its own detached `ade conduct CARD` session; when one ends, pick again.
     Each card is tried once per run, so the run ends when nothing is flying and nothing untried is free."""
@@ -211,9 +218,8 @@ def lanes(ctx, ids, n, tried=None):
         board = [c for c in board if c["status"] not in ("landed", "closed") and (ids or not waiting(ctx, c))]  # one named by hand flies regardless
         _reap()
         up = flying(ctx)
-        again = lambda c: c["id"] in tried and not waiting(ctx, c) and _answers(ctx, c["id"]) - _ANSWERED.get(c["id"], set())
         blocked = {}
-        picked = free(ctx, [c for c in board if c["id"] not in tried or again(c)], up, blocked)[:max(0, n - len(up))]
+        picked = free(ctx, [c for c in board if c["id"] not in tried or _again(ctx, c, tried)], up, blocked)[:max(0, n - len(up))]
         for i, (a, folder) in blocked.items():
             if i not in told:
                 told.add(i)
@@ -286,7 +292,7 @@ def conduct(ctx, c, rt):
             return _park(ctx, c, stop, "the loop ended without a stop the route can read")
         m = _CODE.match(stop["note"])
         row = route.pick(rt.get("stop", []), stop["stage"], stop["outcome"], m and m[1])
-        key = (stop["stage"], stop["outcome"], stop["note"])
+        key = (stop["stage"], stop["outcome"], m[1] if m else stop["note"])  # an error line's session id or duration must not hide a repeat
         if row is None or row["then"] == "park":
             return _park(ctx, c, stop, "the route parks this stop")
         if key == last:
@@ -387,7 +393,8 @@ def _round(ctx, args, tried, done):
         # model) is flown in the same run; each card is tried once, and a parked one waits for the next run.
         todo = [stages.card(ctx, i, args.theirs) for i in args.cards] if args.cards else [
             c for c in records.merged(ctx, "card").values() if c["status"] != "landed"]
-        c = next((c for c in todo if c["status"] != "closed" and c["id"] not in done and c["id"] not in tried and (args.cards or not waiting(ctx, c))), None)
+        c = next((c for c in todo if c["status"] != "closed" and (_again(ctx, c, tried) or c["id"] not in done and c["id"] not in tried)
+                  and (args.cards or not waiting(ctx, c))), None)
         if c is None:
             break
         if capped(ctx):
@@ -397,6 +404,7 @@ def _round(ctx, args, tried, done):
         before = len(records.read(ctx, "journal"))
         records.append(ctx, "flight", {"flight": os.environ["ADE_FLIGHT_ID"], "card": c["id"]})
         tried.add(c["id"])  # the id this run started: after a renumbering it names the other machine's card
+        _ANSWERED[c["id"]] = _answers(ctx, c["id"])
         verdict = conduct(ctx, c, rt)
         c = _now(ctx, c) or c  # report the id the card carries after the run, never the old one
         done[c["id"]] = verdict

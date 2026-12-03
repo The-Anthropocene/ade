@@ -18,7 +18,7 @@ PLANS = {"max20x": 10, "max5x": 5, "pro": 1}
 KINDS = ("tokens_in", "tokens_out", "cache_read", "cache_write")
 # Each provider's own names for the same four counts; the first one present wins.
 NAMES = {"tokens_in": ("input_tokens",), "tokens_out": ("output_tokens",),
-         "cache_read": ("cache_read_input_tokens", "cached_input_tokens"),
+         "cache_read": ("cache_read_input_tokens", "cached_input_tokens", "cache_read_tokens"),
          "cache_write": ("cache_creation_input_tokens",)}
 
 
@@ -80,6 +80,15 @@ def parse(stdout):
         for node in (obj, obj.get("item"), obj.get("part")):  # the model the provider says it served (claude's init event)
             if isinstance(node, dict) and isinstance(node.get("model"), str) and node["model"]:
                 fields["served_model"] = node["model"]
+        mu = obj.get("modelUsage")
+        if isinstance(mu, dict) and isinstance(obj.get("text"), str):  # grok: one reply, the answer in top-level text
+            text = obj["text"]
+            if len(mu) == 1:
+                fields["served_model"] = next(iter(mu))
+        if "conversation_id" in obj and isinstance(obj.get("status"), str):  # agy: one reply; anything but SUCCESS, or an empty answer (a denied tool), is a failed call
+            text = obj["response"] if isinstance(obj.get("response"), str) else ""
+            if obj["status"] != "SUCCESS" or not text.strip():
+                fields["failed"] = 1
         item = obj.get("item") or {}
         if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
             text = item["text"]  # codex: the last agent message is the answer

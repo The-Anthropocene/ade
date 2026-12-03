@@ -99,7 +99,7 @@ def _parallel(repo):
 def _cut_off(repo):
     """c1 and c2 built; c1's landing is cut off right after its merge (the merge commit, no records), as land's own is."""
     _built(repo, {"c1": {"a.txt": "a\n"}, "c2": {"b.txt": "b\n"}})
-    _git(repo, {**os.environ, "ADE_PROVIDER": "fake"}, "merge", "--no-ff", "-q", "-m", "land c1: a", "ade/c1")
+    _git(repo, os.environ, "merge", "--no-ff", "-q", "-m", "land c1: a", "ade/c1")
 
 
 def _resumed(repo, env):
@@ -112,22 +112,16 @@ def _resumed(repo, env):
 
 def _meet(repo):
     """Card c3 built off main, then main moves the same line: the lane's branch now conflicts with trunk."""
-    env = {**os.environ, "ADE_PROVIDER": "fake"}
-    wt = repo.parent / f"{repo.name}-c3"
-    _git(repo, env, "worktree", "add", "-q", "-b", "ade/c3", str(wt), "main")
-    (wt / "README.md").write_text("# lane\n", encoding="utf-8")
-    _git(wt, env, "commit", "-qam", "c3: built")
-    _git(repo, env, "worktree", "remove", "--force", str(wt))
+    _built(repo, {"c3": {"README.md": "# lane\n"}})
     (repo / "README.md").write_text("# trunk\n", encoding="utf-8")
-    _git(repo, env, "commit", "-qam", "trunk moved")
+    _git(repo, {**os.environ, "ADE_PROVIDER": "fake"}, "commit", "-qam", "trunk moved")
 
 
 def _redo(repo):
     # The cure for a conflict: the lane starts again from trunk (its work is the fake's one line), then flies.
-    env = {**os.environ, "ADE_PROVIDER": "fake"}
-    out = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=repo, env=env, capture_output=True, text=True).stdout
+    out = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=repo, capture_output=True, text=True).stdout
     lane = next(l.split(" ", 1)[1] for l in out.splitlines() if l.startswith("worktree ") and l.endswith("/c3"))
-    _git(Path(lane), env, "reset", "-q", "--hard", "main")
+    _git(Path(lane), os.environ, "reset", "-q", "--hard", "main")
 
 
 def _main_green(repo, env):
@@ -181,13 +175,12 @@ SCENARIOS = {
     # The starter requires the header: a card naming a file that does not exist yet lands with no hand step (the
     # builder writes the header, the driver regenerates the graph).
     "newcomer-python": {"start": "python", "steps": [["loop", "c1"],
-                                                     ["card", "add", "add a fresh module", "--path", "fresh.py",
-                                                      "--done", "it exists"], ["loop", "c2"]]},
-    "newcomer-git-init-first": {"start": "python", "steps": [["loop", "c1"]],
-                                "before": lambda repo, env: _git(repo, env, "init", "-q", "-b", "master")},
+                                                     ["card", "add", "add a fresh module", "--path", "fresh.py", "--done", "it exists"], ["loop", "c2"]]},
+    "newcomer-git-init-first": {"start": "python", "steps": [["loop", "c1"]], "before": lambda repo, env: _git(repo, env, "init", "-q", "-b", "master")},
     "newcomer-typescript": {"start": "typescript", "needs": "node", "steps": [["loop", "c1"]]},
     "install-existing": {"steps": [["init"], "commit", ["card", "add", "note add", "--path", "calc.py", "--done", "noted"],
-                                   ["loop", "c1"], {"argv": ["watch", "--once", "c1"], "says": "landed"},
+                                   {"argv": ["loop", "c1"], "says": "not pushed (a rehearsal"},
+                                   {"argv": ["watch", "--once", "c1"], "says": "landed"},
                                    {"argv": ["land", "c1"], "says": "already landed"},
                                    {"argv": ["push"], "says": "nothing pushed"},
                                    ["session", "start", "peek", "--", "status"],
@@ -334,15 +327,15 @@ def scenario(name, spec, base, env):
         return {"name": name, "result": "skip", "why": f"{spec['needs']} is not on PATH", "checkpoints": []}
     if spec.get("before"):
         spec["before"](repo, env)  # runs on the empty folder, before the starter's init
+    steps = spec["steps"]
     if spec.get("start"):
-        steps = [["init", "--starter", spec["start"]], *spec["steps"]]
+        steps = [["init", "--starter", spec["start"]], *steps]
     else:
         for rel, text in EXISTING.items():
             (repo / rel).write_text(text, encoding="utf-8")
         _git(repo, env, "init", "-q", "-b", "main")
         _git(repo, env, "add", "-A")
         _git(repo, env, "commit", "-qm", "an existing project")
-        steps = spec["steps"]
     checkpoints, started = [], time.monotonic()
     for step in steps:
         t = time.monotonic()
@@ -354,16 +347,14 @@ def scenario(name, spec, base, env):
         if callable(step):
             step(repo)
             continue
-        says, stdin = (step.get("says"), step.get("stdin")) if isinstance(step, dict) else (None, None)
-        lacks = step.get("lacks", ()) if isinstance(step, dict) else ()
-        extra = step["env"](repo) if isinstance(step, dict) and step.get("env") else {}
-        if isinstance(step, dict):
-            step = step["argv"](repo) if callable(step["argv"]) else step["argv"]
+        d = step if isinstance(step, dict) else {"argv": step}
+        says, stdin, lacks = d.get("says"), d.get("stdin"), d.get("lacks", ())
+        extra = d["env"](repo) if d.get("env") else {}
+        step = d["argv"](repo) if callable(d["argv"]) else d["argv"]
         r = _ade(repo, {**env, **extra}, step, stdin(repo) if callable(stdin) else stdin)
         rc = 0 if r.returncode in spec.get("allow", ()) else r.returncode
         out = r.stdout + r.stderr
-        rc = rc or (0 if not says or says in out else 1)  # a step may also demand a line of its output
-        rc = rc or int(any(t in out for t in lacks))  # and text its output must not hold
+        rc = rc or int(bool(says and says not in out) or any(t in out for t in lacks))  # a step may demand a line of output, and bar text
         codes = sorted({w.strip("[]") for w in out.split() if w.startswith("[") and "." in w and w.endswith("]")})
         checkpoints.append({"step": "ade " + " ".join(step), "rc": rc, "wall_s": round(time.monotonic() - t, 2),
                             "refusals": codes, "tail": out.strip().splitlines()[-3:]})
@@ -371,11 +362,10 @@ def scenario(name, spec, base, env):
             break
     rows = _records(repo)
     landed = any(r["type"] == "card" and r.get("status") == "landed" for r in rows)
-    ok = landed and all(c["rc"] == 0 for c in checkpoints)
     why = spec["expect"](repo, env) if spec.get("expect") else None
     if why:
         checkpoints.append({"step": "expect", "rc": 1, "wall_s": 0, "refusals": [], "tail": [why]})
-    return {"name": name, "result": "pass" if ok and not why else "fail", "landed": landed,
+    return {"name": name, "result": "pass" if landed and not why and all(c["rc"] == 0 for c in checkpoints) else "fail", "landed": landed,
             "calls": sum(r["type"] == "usage" for r in rows), "wall_s": round(time.monotonic() - started, 2),
             "checkpoints": checkpoints}
 
@@ -391,8 +381,7 @@ def run(args, cwd):
     results = []
     try:
         for name in args.only or SCENARIOS:
-            res = scenario(name, SCENARIOS[name], base, env)
-            results.append(res)
+            results.append(res := scenario(name, SCENARIOS[name], base, env))
             extra = res.get("why") or f"{res['calls']} calls, {res['wall_s']}s"
             print(f"{res['result']:<5} {name:<24} {extra}")
             if res["result"] == "fail":

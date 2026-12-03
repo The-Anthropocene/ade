@@ -7,7 +7,7 @@ import os
 import sys
 import time
 
-from ade import budget, config, display, records, stages, wait
+from ade import budget, config, decisions, display, records, stages, wait
 from ade.refuse import refuse
 from ade.verbs import conduct, decide, digest, telemetry
 from ade.verbs.handover import next_command
@@ -68,7 +68,7 @@ def follow(ctx, every):
         while True:
             print("\033[H\033[2J", end="")
             show(ctx)
-            qs = decide.queue(ctx) + decide.waiting(ctx) if sys.stdin.isatty() else []
+            qs = decisions.queue(ctx) + decisions.waiting(ctx) if sys.stdin.isatty() else []
             if qs:
                 print(f"{len(qs)} to decide: press d")
             if key(every) == "d" and qs:
@@ -141,7 +141,7 @@ def show(ctx):
         nxt = "" if c["status"] == "landed" else f"  -> {next_command(ctx, c, journal)}"
         if c["status"] == "open" and conduct.waiting(ctx, c):
             q = conduct.holding(ctx, c)
-            state, nxt = "held", f"  -> ade decide --answer {q['id']} {(decide.FORMS.get(q.get('rec')) or ['retry'])[0]}"
+            state, nxt = "held", f"  -> ade decide --answer {q['id']} {(decisions.FORMS.get(q.get('rec')) or ['retry'])[0]}"
         print(f"  {c['id']:<5} {state:<24} {c['title']}{nxt}")
     if done:
         print(f"  {len(done)} landed")
@@ -149,10 +149,10 @@ def show(ctx):
         print("  no cards: ade card add TITLE --path GLOB --done TEXT")
     if flights := records.read(ctx, "flight"):
         print(f"flight {flights[-1]['flight']}: {flights[-1]['card']}")
-    qs = decide.queue(ctx)
+    qs = decisions.queue(ctx)
     print(f"decisions: {len(records.merged(ctx, 'decision'))}, {len(qs)} open question(s)"
           + (f", next due {qs[0].get('deadline') or 'no deadline'} ({qs[0]['id']}): ade decide --queue" if qs else ""))
-    if w := decide.waiting_line(ctx):
+    if w := decisions.waiting_line(ctx):
         print(w)
     print(telemetry.meter_text(ctx) or "week meters: none in use")
     if line := digest.idle_line(ctx):

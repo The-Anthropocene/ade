@@ -9,8 +9,8 @@ Start with `ade handover --role ROLE`. Verbs:
 
 - `ade budget`: print core lines, hooks, refusal codes and tests against their budgets; fails when a hard row is over (component rows are notes); --refusals counts firings
   `ade budget [--refusals] [--tests]`
-- `ade card`: add, list, show, hold, close, snooze and re-path cards; a card needs paths and a done line, and a recurring one opens again every N days
-  `ade card add TITLE --path GLOB --done TEXT [--every DAYS] [--proof CMD] [--hold REASON] [--profile NAME] [--why TEXT] | ade card draft SENTENCE | ade card list [--free] | ade card show ID | ade card hold ID REASON | ade card close ID --why TEXT | ade card snooze ID --until DATE|Nd | ade card paths ID --path GLOB [--path GLOB ...] [--add]`
+- `ade card`: add, list, show, hold, close (a landed card only when its PR closed unmerged), snooze, re-path and edit the text of cards; a card needs paths and a done line, and a recurring one opens again every N days
+  `ade card add TITLE --path GLOB --done TEXT [--every DAYS] [--proof CMD] [--hold REASON] [--profile NAME] [--why TEXT] | ade card draft SENTENCE | ade card list [--free] | ade card show ID | ade card hold ID REASON | ade card close ID --why TEXT | ade card snooze ID --until DATE|Nd | ade card paths ID --path GLOB [--path GLOB ...] [--add] | ade card edit ID [--title T] [--done D] [--why W]`
 - `ade cockpit`: the pilot's view: every open card with its state and next command, plus budgets; orca mode opens it in Orca too
   `ade cockpit [--mode cli|orca|auto] [--follow] [--every SECONDS]`
 - `ade conduct`: walk the board through `ade loop` until no open card is left untried, one card at a time or several whose reach the graph keeps apart; route every stop by ade/route.toml, wake a model only where the route says wake. Pilots: run it as a background task the harness tracks and reports the finish of (Claude Code's background Bash, or the equivalent in Codex, OpenCode and Pi), never a detached `&`, nohup or setsid shell, whose finish wakes nobody, and keep working: the flight band (Claude Code) or the cockpit terminal shows each stage, and the background task's own finish is the one wake; safe because each lane builds in its own worktree and branch, tests run in a detached checkout, and land waits only if the main checkout has uncommitted edits to the very paths the card changes or if the main checkout is not on the trunk branch, so do not edit a flying card's paths and keep the main checkout on trunk
@@ -26,7 +26,7 @@ Start with `ade handover --role ROLE`. Verbs:
 - `ade handover`: generate a role's working context from records and graph; prints its token estimate, fails over budget
   `ade handover [--role R]`
 - `ade hook`: Claude Code hook entry: brief (first-edit briefing, protected paths), bash (the guard), read (secret Read/Grep under tracked: secret_ok), grep (graph notes on search output), turn-end (holds), start (handover)
-  `ade hook brief|bash|read|grep|turn-end|start  (stdin: the hook event's JSON)`
+  `ade hook brief|bash|read|grep|turn-end|start  (stdin: the hook event's JSON, Claude's or agy's camelCase)`
 - `ade init`: start a new project in an empty folder, or install or refresh ADE in a repo from ade.toml; idempotent, --dry-run prints the diff
   `ade init [--starter python|typescript] [--dry-run] [--yes] [--no-commit]`
 - `ade land`: land a card whose lane tree has an approved review and passing tests: merge, verdict, outcome
@@ -43,7 +43,7 @@ Start with `ade handover --role ROLE`. Verbs:
   `ade q run -- CMD | ade q show ID [--page N] | ade q grep ID|all PATTERN | ade q sql QUERY | ade q list`
 - `ade rehearse`: one full loop per config option on throwaway repos with the fake provider; reports calls, wall time and refusals
   `ade rehearse [--only NAME] [--keep] [--coverage]`
-- `ade session`: run an ade verb detached from this terminal (no tmux, any platform), list sessions live or ended, follow one, stop one
+- `ade session`: run an ade verb detached from this terminal (no tmux, any platform), only for a flight that must outlive the agent session (a closed terminal, a run past the harness background-task limit, a scheduler, a harness with no tracked background task), never one per card (several cards from an agent: one tracked background `ade conduct --lanes 3 c12 c13 c14`, with a tracked bounded `ade wait time 10m --bound 30m` beside it where the host stops an idle session); list sessions live or ended, follow one, stop one
   `ade session start NAME -- VERB [ARGS] | ade session list | ade session attach NAME [--follow] | ade session stop NAME`
 - `ade setup`: a terminal panel to switch the kit's parts on and off; shows the ade.toml diff first, saves through parts.rewrite; a numbered list when there is no terminal or NO_COLOR is set
   `ade setup`
@@ -69,7 +69,7 @@ ade.toml sections (a section you leave unset takes the kit default):
   [land]  Which changes wait for a person's answer before they land.
   [budgets]  The size limits that keep the kit and its briefings small.
     [budgets.components]
-  [providers.*]: [providers.claude], [providers.codex], [providers.opencode], [providers.pi]
+  [providers.*]: [providers.claude], [providers.codex], [providers.opencode], [providers.pi], [providers.grok], [providers.agy]
   [review]  How a lane's diff is reviewed, and by which engine.
   [conduct]  How ADE's conductor routes stops, waits and parks a card, and how much it may spend in a day or week.
   [cards]  How long a drafted card waits for a veto before it flies.
@@ -101,7 +101,7 @@ Where things belong:
 - After pulling a new kit, a person runs `ade init`.
 - The kit version is what `ade --version` prints; take it from there, not from memory or a file.
 - `ade init` warns when a `[guards] secrets` glob hides tracked code from agents and reviewers; narrow the glob or allow it with `[guards] secret_ok` (`tracked:GLOB`).
-- `ade card close ID --why TEXT` is final: the card is retired and conduct never flies it again, so close only a card that will not be done.
+- `ade card close ID --why TEXT` is final: the card is retired and conduct never flies it again, so close only a card that will not be done; a landed card closes only when its PR closed unmerged.
 - A card whose done line needs a browser, an idle machine, a person or paths outside the repo is added with `--hold`.
 - A card's `--done` is when it is finished, and the proof: usually a command's output, a page, a figure or a runtime log (a rehearsal line counts); keep a test only for a lasting hazard. `--proof CMD` makes land run the proof itself.
 

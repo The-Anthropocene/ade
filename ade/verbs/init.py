@@ -2,7 +2,7 @@
 # what: start a new project in an empty folder, or install or refresh ADE in a repo from ade.toml; idempotent, --dry-run prints the diff
 # cmd: ade init [--starter python|typescript] [--dry-run] [--yes] [--no-commit]
 # reads: ade.toml, existing generated files
-# writes: git repo and starter files (new project), ade.toml (once), .gitignore, .gitattributes, .claude/, .codex/hooks.json, .opencode/plugin/ade.ts, .pi/extensions/ade.ts, AGENTS.md, graph.json, .ade/kit.json, .ade/template.toml, .ade/news.md
+# writes: git repo and starter files (new project), ade.toml (once), .gitignore, .gitattributes, .claude/, .codex/hooks.json, .agents/hooks.json, .opencode/plugin/ade.ts, .pi/extensions/ade.ts, AGENTS.md, graph.json, .ade/kit.json, .ade/template.toml, .ade/news.md
 import difflib
 import json
 import re
@@ -169,14 +169,21 @@ def run(args, cwd):
                "run `git init -b main` first, then `ade init`; or run `ade init` in an empty folder to start a project")
     if not args.dry_run and not args.no_commit:
         _identity(root)
+    install.check_json(root)
     ctx = config.load_at(root)
-    made = []
+    made, kept = [], []
     if not (root / "ade.toml").is_file():
         # An existing repo's quirks are read once, into the first ade.toml; each choice is printed with its reason.
         found, pick = survey.survey(root, ctx.cfg["git"]["remote"])
         print("\n".join(["ade init: this repository, as found"] + [f"  {x}" for x in found]))
+        sf = root / ".claude" / "settings.json"
+        kept = install.removed(ctx, install.read_json(host.read(sf), ".claude/settings.json")) if sf.is_file() else []
+        if kept:
+            print(f"ade init: keeping {len(kept)} rule(s) from .claude/settings.json" + (" (--dry-run would write them to ade.toml):" if args.dry_run else " in ade.toml"))
+            if args.dry_run:
+                print("\n".join(f"  {k:<5} {r}" for k, r in kept))
         if not args.dry_run:
-            host.write(root / "ade.toml", firstrun.with_defaults(survey.apply(host.read(install.TEMPLATE), pick)))
+            host.write(root / "ade.toml", firstrun.with_defaults(survey.apply(host.read(install.TEMPLATE), pick), kept))
             print("wrote ade.toml")
             made = ["ade.toml"]
             ctx = _pick(args, root)
@@ -223,7 +230,7 @@ def run(args, cwd):
     if "claude" in engines and md.is_file() and not re.search(r"(?m)^\s*@AGENTS\.md\s*$", host.read(md)):
         print("Claude Code reads CLAUDE.md instead of AGENTS.md here, so add the line `@AGENTS.md` to CLAUDE.md for Claude seats to see ADE's block")
     f = root / ".claude" / "settings.json"
-    gone = install.removed(ctx, json.loads(host.read(f))) if f.is_file() else []
+    gone = install.removed(ctx, install.read_json(host.read(f), ".claude/settings.json")) if f.is_file() and not (kept and args.dry_run) else []  # a first dry run already listed them as kept
     if gone:
         print(f"ade init: removing {len(gone)} rule(s) from .claude/settings.json that ade.toml no longer has:")
         for kind, rule in gone:
@@ -270,5 +277,5 @@ def run(args, cwd):
             # Files rewritten identical to HEAD (uninstall then init) leave nothing to commit.
             if git(root, "diff", "--cached", "--quiet", "--", *paths, check=False).returncode == 1:
                 git(root, "commit", "-q", "-m", "install ade", "--", *paths)
-                print("committed: install ade")
+                print("committed: install ade (undo: git reset --soft HEAD~1; --no-commit or --dry-run skips the commit)")
         print("next: `ade card add` and `ade loop <card>`")

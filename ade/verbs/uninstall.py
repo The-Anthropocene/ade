@@ -2,7 +2,7 @@
 # what: remove everything `ade init` generated (hooks, rules, agents, AGENTS.md block, graph); keep ade.toml and records
 # cmd: ade uninstall [--dry-run]
 # reads: ade.toml, the generated files
-# writes: .git/info/exclude (ade's block), lane share links, .claude/settings.json, .claude/settings.local.json, .codex/hooks.json, .claude/agents/ade-*.md, .claude/skills/ade/SKILL.md, .agents/skills/ade/SKILL.md, .claude/skills/ade-flight-band/*, .opencode/plugin/ade.ts, .pi/extensions/ade.ts, AGENTS.md, .gitattributes, graph.json
+# writes: .git/info/exclude (ade's block), lane share links, .claude/settings.json, .claude/settings.local.json, .codex/hooks.json, .agents/hooks.json, .claude/agents/ade-*.md, .claude/skills/ade/SKILL.md, .agents/skills/ade/SKILL.md, .claude/skills/ade-flight-band/*, .opencode/plugin/ade.ts, .pi/extensions/ade.ts, AGENTS.md, .gitattributes, graph.json
 from ade import config, install
 from ade.stages import lane, lane_path
 from ade.verbs.init import _write

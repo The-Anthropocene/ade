@@ -7,9 +7,8 @@ import contextlib
 import json
 import os
 
-from ade import config, host, display, providers, records, stages, wait
+from ade import config, decisions, host, display, providers, records, stages, wait
 from ade.refuse import Refusal, refuse
-from ade.verbs import decide
 
 
 def add_flags(p):
@@ -35,14 +34,14 @@ def add(p):
     p.add_argument("card")
     p.add_argument("--theirs", action="store_true", help="run the other machine's card when an id was renumbered")
     add_flags(p)
-    p.add_argument("--hold-land", action="store_true", help="this run only: stop at land and ask a person, as a [land] ask path does")
+    p.add_argument("--hold-land", action="store_true", help="this run only: stop at land and ask a person, as a [land] ask path does; an agent's answer counts only if the person set [conduct] answerer = \"agent\"")
     p.add_argument("--json", action="store_true", help="end the stop with one JSON line: card, stage, outcome, next")
 
 
 def stop_line(ctx, card, stage, outcome, nxt):
     """The one JSON line a stop ends with. A stop for judgement also carries the open question nearest its deadline."""
     row = {"card": card, "stage": stage, "outcome": outcome, "next": nxt}
-    qs = decide.queue(ctx) if outcome in ("needs-judgement", "parked") else []
+    qs = decisions.queue(ctx) if outcome in ("needs-judgement", "parked") else []
     if qs:
         row.update(question=qs[0]["text"], recommendation=qs[0].get("rec"), default=qs[0].get("default"),
                    deadline=qs[0].get("deadline"))
@@ -57,6 +56,10 @@ def billing(ctx):
     if not QUIET and "claude" in {providers.engine(ctx, r) for r in ctx.cfg["roles"]}:
         key = "ANTHROPIC_API_KEY" in ctx.cfg["providers"].get("claude", {}).get("secrets", {})
         print("claude lanes: " + ("API key" if key else "login"))
+    if not QUIET and os.environ.get("ADE_PROVIDER") != "fake":  # a rehearsal pushes nothing, so says nothing
+        mode = ctx.cfg["git"]["push"]
+        print("push: " + {"land": "trunk is pushed once merged", "pr": "ade/<card> is pushed and a pull request opened",
+                          "manual": "nothing is pushed until `ade push`"}.get(mode, mode))
 
 
 @contextlib.contextmanager

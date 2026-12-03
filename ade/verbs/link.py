@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 from pathlib import Path
 
 from ade import install
@@ -76,6 +77,18 @@ def _upgrade(old):
     return _nums(found[0]) < _nums(here)
 
 
+def _shadow(dst):
+    # Ask the login shell which ade a new shell would run; say so when it is not the launcher. Silent on any failure.
+    try:
+        got = subprocess.run([os.environ["SHELL"], "-lc", "command -v ade"], capture_output=True, text=True,
+                             timeout=5, stdin=subprocess.DEVNULL).stdout.strip().splitlines()[-1]
+        if os.path.isabs(got) and os.path.exists(got) and not os.path.samefile(got, dst):
+            print(f"{got} comes earlier on your login PATH, so a new shell would run it instead of {dst}; "
+                  f"remove it, or put {dst.parent} earlier on PATH")
+    except (OSError, KeyError, IndexError, subprocess.SubprocessError):
+        pass
+
+
 def run(args, cwd):
     found = shutil.which("ade")
     if found and not _ours(Path(found)):
@@ -113,9 +126,13 @@ def run(args, cwd):
         return 0
     if held:
         print(note, end="")
+        if not nt:
+            _shadow(dst)
         return 1
     dst.write_text(body, newline="")
     if not nt:
         dst.chmod(0o755)
     print(f"wrote {dst}; `ade` now runs {cmd} in any new shell (delete that one file to undo)")
+    if not nt:
+        _shadow(dst)
     return 0

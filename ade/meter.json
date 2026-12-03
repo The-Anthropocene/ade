@@ -16,17 +16,18 @@
   },
   "sets": {
     "warm-free": {
-      "A": 1.181,
-      "B": 0.719,
+      "A": 1.712,
+      "B": 1.043,
       "warmWriteFactor": 0,
-      "fableWeight": 4.25,
+      "fableWeight": 2.6,
       "default": true
     },
     "equal-price": {
       "A": 0.7285,
       "B": 0.7276,
       "warmWriteFactor": 1,
-      "fableWeight": 4.5
+      "fableWeight": 4.5,
+      "note": "not refit in c1231; numbers unchanged"
     }
   },
   "weights": {
@@ -44,7 +45,7 @@
     },
     "fable": {
       "value": "set.fableWeight",
-      "status": "fitted, weak"
+      "status": "fitted from one meter week on per-turn, per-model usage (c1231); range 2.5 to 2.7, base 1.3 to 1.6"
     }
   },
   "fiveHourToWeeklyRatio": {

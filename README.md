@@ -30,14 +30,14 @@ uv tool install atlas-ade    # or: pipx install atlas-ade
 ```
 
 ```sh
-ade init                                          # in your repo: settings, hooks, a first graph
-ade card add "say hello" --path hello.py --done "it prints hello"   # prints the card's id
-ade loop c1                                       # that id: lane, build, review, test, land
+ade init            # in an empty folder: writes a starter card, c1
+ade loop c1         # lane, build, review, test, land
+ade card show c1    # what landed, and its proof
 ```
 
-In an empty folder, `ade init` writes a starter card c1 of its own, so your "say hello" card is c2 there.
+In a repository you already have, start with `ade init --dry-run` to see what it would change, then `ade init`. Add a card with `ade card add "say hello" --path hello.py --done "it prints hello"` then fly it with `ade loop <id>`, using the id that command prints.
 
-You need git and one of Claude Code, Codex, OpenCode or Pi, installed and signed in. To try it without spending anything, run `ade rehearse`.
+You need git and one of Claude Code, Codex, OpenCode or Pi, installed and signed in. To try it without spending anything, run `ade rehearse` in a normal terminal: inside a sandboxed agent, such as Codex's sandbox, it stops with `lane.sandboxed` by design.
 
 By default each landing pushes your trunk and an `ade-records` branch (cards and decisions) to `origin`. On a shared or protected repo, set `[git] push = "pr"` in ade.toml to get a pull request instead, or `"manual"` to push only when you run `ade push`.
 

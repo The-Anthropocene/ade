@@ -342,7 +342,9 @@ def check(cfg, command, root, cwd, branch):
 def _targets(cfg, cmd, args):
     # Tokens a segment writes: redirect targets, [guards] writers' args, `sed -i` / `perl -i` files.
     targets = [args[i + 1] for i, a in enumerate(args[:-1]) if a in REDIRECT]
-    inplace = cmd in ("sed", "perl") and any(re.fullmatch(r"-[A-Za-z]*i.*|--in-place.*", a) for a in args)
+    # perl reads -M, -I, -e, -E, -x... as taking the rest of the word, so only no-argument letters may precede its i.
+    pat = r"-[0-9anpslcwWtTuUS]*i.*" if cmd == "perl" else r"-[A-Za-z]*i.*|--in-place.*"
+    inplace = cmd in ("sed", "perl") and any(re.fullmatch(pat, a) for a in args)
     if cmd in cfg["guards"]["writers"] or cmd in WRITERS or inplace:
         words, skip, script = [], False, inplace
         for a in args:

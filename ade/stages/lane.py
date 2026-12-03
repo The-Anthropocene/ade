@@ -2,14 +2,14 @@
 # what: lane stage: a git worktree per card under $ADE_WORK on branch ade/<card>
 # cmd: -
 # reads: lane worktree
-# writes: $ADE_WORK lanes (with this machine's .claude/settings.local.json and [lanes] share links), ade/<card> branch,
+# writes: $ADE_WORK lanes (with this machine's .claude/settings.local.json, .agents/hooks.json and [lanes] share links), ade/<card> branch,
 #   an ade block in .git/info/exclude
 import os
 from pathlib import Path
 
 from ade import host
 from ade.gitx import git
-from ade.install import LOCAL
+from ade.install import AGY, LOCAL
 from ade.refuse import refuse
 from ade.stages import Result, branch, lane_path, main, moved, premise
 
@@ -17,10 +17,11 @@ from ade.stages import Result, branch, lane_path, main, moved, premise
 def _hooks(ctx, lp):
     # A worktree checks out tracked files only; the hooks live in the gitignored local settings, so they go too,
     # on every pass, so a lane made before an `ade init` rerun still runs this machine's current hooks.
-    local = ctx.root / LOCAL
-    if local.is_file():
-        (lp / LOCAL).parent.mkdir(exist_ok=True)
-        host.write(lp / LOCAL, host.read(local))
+    for rel in (LOCAL, AGY):  # AGY: .agents/hooks.json, agy's hooks
+        src = ctx.root / rel
+        if src.is_file():
+            (lp / rel).parent.mkdir(exist_ok=True)
+            host.write(lp / rel, host.read(src))
 
 
 MARK = "# ade: the [lanes] share links in lanes; every lane pass rewrites this block, `ade uninstall` removes it"
@@ -103,6 +104,13 @@ def run(ctx, c):
                "(codex app-server, claude) cannot run",
                "run ade loop/conduct from a plain terminal, or start the Codex pilot with --sandbox danger-full-access "
                "(ADE's lanes carry their own guards)")
+    t = main(ctx)  # a trunk behind its remote-tracking ref (local refs only, no fetch) would rebuild landed work
+    remote = git(ctx.root, "config", "--get", f"branch.{t}.remote", check=False).stdout.strip() or "origin"
+    if git(ctx.root, "rev-parse", "-q", "--verify", f"refs/remotes/{remote}/{t}", check=False).returncode == 0:
+        n = git(ctx.root, "rev-list", "--count", f"refs/heads/{t}..refs/remotes/{remote}/{t}", check=False).stdout.strip()
+        if n.isdigit() and int(n) > 0:
+            refuse("lane.refused", f"{t} is {n} commits behind {remote}/{t}, so the lane would rebuild work already landed there",
+                   f"git pull --ff-only, then `ade loop {c['id']}`")
     try:
         lp.parent.mkdir(parents=True, exist_ok=True)
         probe = lp.parent / f".ade-probe-{c['id']}"  # an existing folder may still be unwritable

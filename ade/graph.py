@@ -221,7 +221,7 @@ def build(root, cfg):
         try:
             lits = {x.value.rstrip("/") for x in ast.walk(ast.parse(code[t][0])) if isinstance(x, ast.Constant)
                     and isinstance(x.value, str) and x.value.strip("/")}
-        except (SyntaxError, TypeError):
+        except (SyntaxError, TypeError, MemoryError, RecursionError):
             continue
         for n in tracked:
             parts = n.split("/")
@@ -245,14 +245,24 @@ def load(root, cfg):
     return json.loads(host.read(p)) if p.is_file() else None
 
 
-def comoves(g, rel):
+def comoves(g, rel, steps=3):
     """Co-move edges X -> Y via G from code headers with 'reads: X' and 'writes: Y' (paths or globs, not '-'):
-    for a file matching X, the (Y, G) pairs that are generated from it."""
-    def toks(h, k):
-        return paths(h, k)
-    return [(y, n) for n, f in sorted(g["files"].items()) if f.get("header") and n != rel
-            for x in toks(f["header"], "reads") if matches(rel, [x])
-            for y in toks(f["header"], "writes")]
+    for a file matching X, the (Y, G) pairs that are generated from it, then those generated from each Y, at most
+    `steps` from X; a file already seen is not followed again, so a loop ends."""
+    seen, out, level = {rel}, [], [rel]
+    for _ in range(steps):
+        nxt = []
+        for x in level:
+            for n, f in sorted(g["files"].items()):
+                if not f.get("header") or n == x or not any(matches(x, [r]) for r in paths(f["header"], "reads")):
+                    continue
+                for y in paths(f["header"], "writes"):
+                    if y not in seen:
+                        seen.add(y)
+                        out.append((y, n))
+                        nxt.append(y)
+        level = nxt
+    return out
 
 
 def writers(g, rel):

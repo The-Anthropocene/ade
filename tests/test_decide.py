@@ -9,7 +9,7 @@ import subprocess
 from unittest import mock
 from datetime import timedelta
 
-from ade import config, q, records
+from ade import config, decisions, q, records
 from ade.stages import lane_path
 from ade.verbs import decide, status  # noqa: F401  (imported so the graph records coverage)
 from tests.helpers import FixtureCase
@@ -18,9 +18,9 @@ from tests.helpers import FixtureCase
 class DecideTest(FixtureCase):
     def test_first_sentence_ends_at_terminal_punctuation_and_never_exceeds_the_limit(self):
         # Guards the one helper that briefs and the handover share: same cut rule, bounded length.
-        self.assertEqual(decide.first_sentence("Use X! Then Y."), "Use X!")
-        self.assertEqual(decide.first_sentence("Only one."), "Only one.")
-        cut = decide.first_sentence("word " * 60 + "end. More.", limit=40)
+        self.assertEqual(decisions.first_sentence("Use X! Then Y."), "Use X!")
+        self.assertEqual(decisions.first_sentence("Only one."), "Only one.")
+        cut = decisions.first_sentence("word " * 60 + "end. More.", limit=40)
         self.assertEqual(len(cut), 40)
         self.assertTrue(cut.endswith("…"))
 
@@ -45,7 +45,7 @@ class DecideTest(FixtureCase):
         self.assertEqual(code, 0, out)
         ctx = config.load(str(self.repo))
         d1 = records.merged(ctx, "decision")["d1"]
-        self.assertEqual((d1["superseded_by"], d1["why"], decide.state(d1)), ("d2", "stripes clash", "retired"))
+        self.assertEqual((d1["superseded_by"], d1["why"], decisions.state(d1)), ("d2", "stripes clash", "retired"))
         self.assertNotIn("zebra", self.ade("handover")[1])
         self.assertIn("zebra", self.ade("decide", "--list")[1])
         self.assertEqual(self.ade("decide", "--retire", "d1", "--why", "again")[0], 2)
@@ -81,7 +81,7 @@ class DecideTest(FixtureCase):
         self.assertEqual(self.ade("decide", "--answer", "d1", "sqlite")[0], 0)
         ctx = config.load(str(self.repo))
         qs = records.merged(ctx, "decision")
-        self.assertEqual(decide.line(qs["d1"]), "d1 [app/*] which store for calc history? -> sqlite")
+        self.assertEqual(decisions.line(qs["d1"]), "d1 [app/*] which store for calc history? -> sqlite")
         # Guards the contract: an answer row records who answered; an exact engine marker (codex before claude-code) means agent, never a CLAUDE_CODE_* prefix.
         self.assertIn(qs["d1"]["by"], ("agent", "person", "unknown"))
         with mock.patch.dict(os.environ, {"CLAUDECODE": "1", "CODEX_THREAD_ID": "t"}):
@@ -91,8 +91,8 @@ class DecideTest(FixtureCase):
                 os.environ.pop(n, None)
             self.assertNotEqual(decide.answerer()["by"], "agent")
         later = records.today() + timedelta(days=3)
-        self.assertEqual(decide.state(qs["d2"], later), "defaulted")
-        self.assertEqual([d["id"] for d in decide.queue(ctx, later)], [])
+        self.assertEqual(decisions.state(qs["d2"], later), "defaulted")
+        self.assertEqual([d["id"] for d in decisions.queue(ctx, later)], [])
         self.assertIn("1 to decide", self.ade("status", "--line")[1])
         # Guards the contract: a question naming a card without --card warns but is still recorded; with --card it is silent.
         code, out = self.ade("decide", "--ask", "--rec", "y", "--default", "n", "--by", "2d", "land c12?")
@@ -109,8 +109,8 @@ class DecideTest(FixtureCase):
         self.ade("card", "add", "later hold", "--path", "app/*", "--done", "x")
         self.assertEqual(self.ade("card", "hold", "c2", "later")[0], 0)
         ctx = config.load(str(self.repo))
-        self.assertEqual([d["id"] for d in decide.queue(ctx)], ["d1", "d2", "d3"])
-        self.assertIsNone(decide.queue(ctx)[1].get("deadline"))
+        self.assertEqual([d["id"] for d in decisions.queue(ctx)], ["d1", "d2", "d3"])
+        self.assertIsNone(decisions.queue(ctx)[1].get("deadline"))
         self.assertEqual(self.ade("handover")[0], 0)
         # Guards the next-hops contract: card show ends with one capped 'next:' line that names the held card's open question.
         for _ in range(10):
@@ -131,10 +131,10 @@ class DecideTest(FixtureCase):
                                                  "deadline": (records.today() + timedelta(days=5)).isoformat()}, prefix="d")
             r = records.append(ctx, "decision", {"text": "rule", "paths": ["x/*"], "kind": "ruling", "card": cid},
                                prefix="d")
-            self.assertIn(q["id"], [d["id"] for d in decide.queue(ctx)])
+            self.assertIn(q["id"], [d["id"] for d in decisions.queue(ctx)])
             records.append(ctx, "card", {"id": cid, "status": end})
-            self.assertNotIn(q["id"], [d["id"] for d in decide.queue(ctx)])
-            self.assertIn(r["id"], [d["id"] for d in decide.unsettled(ctx)])
+            self.assertNotIn(q["id"], [d["id"] for d in decisions.queue(ctx)])
+            self.assertIn(r["id"], [d["id"] for d in decisions.unsettled(ctx)])
 
     def test_bad_arguments_share_one_code_but_each_keeps_its_own_cure_and_show_prints_line_then_text(self):
         # Guards the contract: a verb's bad-argument refusals share a code (budget headroom) yet print distinct cures.
@@ -151,7 +151,7 @@ class DecideTest(FixtureCase):
         d = records.merged(ctx, "decision")["d1"]
         code, out = self.ade("decide", "--show", "d1")
         self.assertEqual(code, 0, out)
-        self.assertEqual(out.splitlines(), [decide.line(d)])  # the line already carries the text; show must not repeat it
+        self.assertEqual(out.splitlines(), [decisions.line(d)])  # the line already carries the text; show must not repeat it
         code, out = self.ade("decide", "--show", "d99")
         self.assertEqual(code, 2)
         self.assertIn("decide.incomplete", out)
@@ -159,7 +159,7 @@ class DecideTest(FixtureCase):
         self.ade("decide", "--ask", "--rec", "land", "--default", "land", "--by", "2d", "land c9?")
         code, out = self.ade("decide", "--answer", "d2", "rework (small): x")
         self.assertEqual(code, 2)
-        self.assertEqual(decide.state(records.merged(config.load(str(self.repo)), "decision")["d2"]), "open")
+        self.assertEqual(decisions.state(records.merged(config.load(str(self.repo)), "decision")["d2"]), "open")
         self.assertEqual(self.ade("decide", "--answer", "d2", "rework: x")[0], 0)
         self.ade("decide", "--ask", "--rec", "land", "--default", "land", "--by", "2d", "land c8?")
         self.assertEqual(self.ade("decide", "--answer", "d3", "drop")[0], 0)

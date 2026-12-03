@@ -87,6 +87,8 @@ def run(args, cwd):
     if done["status"] == "landed" and not log.is_file():
         print(f"{c['id']} landed at {done.get('commit', '')[:10]}; its log is .ade/logs/{c['id']}.log")
         return 0
+    if not log.is_file():
+        print(f"{c['id']} has no lane log yet; it starts when ade loop {c['id']} or ade conduct flies it", file=sys.stderr)
     while True:
         if log.is_file():
             with open(log, "rb") as f:

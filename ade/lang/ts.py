@@ -113,8 +113,11 @@ def imports(name, text, st):
     for spec in specs:
         for t in _targets(spec, name, st):
             hit = _resolve(t, st["files"])
-            if not hit and t.endswith(".json") and (st["root"] / t).is_file():
-                hit = t
+            if not hit and t.endswith(".json"):
+                try:
+                    hit = t if (st["root"] / t).is_file() else hit
+                except OSError:  # a name longer than a file name is no file
+                    pass
             if hit and hit != name:
                 deps.add(hit)
                 break

@@ -145,6 +145,20 @@ class Pick(NamedTuple):
     no_opposite: bool = False  # the builder engine has no opposite, so the reason is printed
 
 
+def dropped(lp):
+    """Warning lines for each {word} the last commit removed from a line and added back nowhere in that file."""
+    out, f, gone, new = [], None, set(), set()
+    for ln in git(lp, "diff", "-U0", "HEAD~1", "HEAD", check=False).stdout.splitlines() + ["diff --git"]:
+        if ln.startswith("diff --git"):
+            out += [f"review edit removed placeholder {w} from {f}" for w in sorted(gone - new)]
+            f, gone, new = None, set(), set()
+        elif ln.startswith("+++ "):
+            f = ln[4:].removeprefix("b/")
+        elif ln[:1] in "-+" and not ln.startswith("---"):
+            (gone if ln[0] == "-" else new).update(re.findall(r"\{\w+\}", ln))
+    return out
+
+
 def pick(ctx, c):
     """Pick(provider name or None, fallback reason or None, no_opposite flag). With [review] engine = "opposite", the roster's other engine
     (claude <-> codex) than the card's latest build usage row; the same engine, with the reason, when that one is
@@ -282,7 +296,8 @@ def run(ctx, c):
             if bad:
                 record(ctx, c, {**row, "tree": t, "result": "changes", "text": text[-4000:]})
                 return Result("needs-judgement", f"the reviewer edited outside the card: {', '.join(bad)}", cure)
-            build.regenerate(ctx, lp)
+            if (lp / ctx.cfg["graph"]["out"]).is_file():
+                build.regenerate(ctx, lp)
             git(lp, "add", "-A")
             git(lp, "commit", "-q", "-m", f"{c['id']}: review edits")
             # Edits stay committed, but they approve only when the text answers APPROVE; a patch in the text is ignored.
@@ -295,7 +310,7 @@ def run(ctx, c):
                 record(ctx, c, {**row, "tree": tree(lp), "result": "changes", "edits": dirty, "text": text[-4000:]})
                 return Result("needs-judgement", (text.strip().splitlines() or [""])[0] or "the review edited the lane and did not approve", cure)
             record(ctx, c, {**row, "tree": tree(lp), "result": "approve", "edits": dirty, "text": text[-4000:]})
-            return Result("advance", "light review: edits applied")
+            return Result("advance", "\n".join(["light review: edits applied", *dropped(lp)]))
         break
     if rnd == 2 and not approves(text) and not dirty:
         record(ctx, c, {**row, "tree": tree(lp), "result": "changes", "text": text[-4000:]})
@@ -355,7 +370,8 @@ def run(ctx, c):
             git(lp, "apply", "--ignore-whitespace", "--recount", str(pf))
     finally:
         pf.unlink(missing_ok=True)
-    build.regenerate(ctx, lp)
+    if (lp / ctx.cfg["graph"]["out"]).is_file():
+        build.regenerate(ctx, lp)
     git(lp, "add", "-A")
     git(lp, "commit", "-q", "-m", f"{c['id']}: review patch")
     # Applied once and approved as applied; the test stage proves the patched tree, and there is no second round.

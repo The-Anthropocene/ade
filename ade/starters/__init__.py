@@ -4,6 +4,7 @@
 # reads: ade/template.toml
 # writes: -
 import importlib
+import keyword
 import pkgutil
 import re
 
@@ -20,7 +21,9 @@ def names():
 def package_name(folder):
     # The folder name, made into an identifier both languages accept; "app" when nothing is left.
     name = re.sub(r"\W+", "_", folder.lower()).strip("_")
-    return name if name and not name[0].isdigit() else "app"
+    name = name if name and not name[0].isdigit() else "app"
+    # A keyword cannot be imported, and tests/test would collide with the starter's own test folder.
+    return name + "_app" if keyword.iskeyword(name) or name in ("tests", "test") else name
 
 
 def files(starter, folder):

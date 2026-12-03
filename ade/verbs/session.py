@@ -1,5 +1,5 @@
 # id: ade.verbs.session
-# what: run an ade verb detached from this terminal (no tmux, any platform), list sessions live or ended, follow one, stop one
+# what: run an ade verb detached from this terminal (no tmux, any platform), only for a flight that must outlive the agent session (a closed terminal, a run past the harness background-task limit, a scheduler, a harness with no tracked background task), never one per card (several cards from an agent: one tracked background `ade conduct --lanes 3 c12 c13 c14`, with a tracked bounded `ade wait time 10m --bound 30m` beside it where the host stops an idle session); list sessions live or ended, follow one, stop one
 # cmd: ade session start NAME -- VERB [ARGS] | ade session list | ade session attach NAME [--follow] | ade session stop NAME
 # reads: .ade/records.jsonl (session rows), .ade/sessions/<name>.log, processes
 # writes: .ade/records.jsonl (session rows), .ade/sessions/<name>.log, an Orca terminal per session in Orca mode

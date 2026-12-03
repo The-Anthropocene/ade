@@ -3,8 +3,8 @@
 # cmd: -
 # reads: ade.toml [cockpit]; the orca and herdr adapters
 # writes: .ade/cockpit.command (macOS launcher), .ade/cockpit.pid (launch claim); nothing else in the repo
-import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -63,7 +63,7 @@ def _open(ctx, command):
     env = {k: v for k, v in os.environ.items() if k not in names}
     if sys.platform == "darwin":
         script = ctx.root / ".ade" / "cockpit.command"
-        script.write_text(f"#!/bin/sh\nunset {' '.join(names)}\ncd {json.dumps(str(ctx.root))} && {command}\n")
+        script.write_text(f"#!/bin/sh\nunset {' '.join(names)}\ncd {shlex.quote(str(ctx.root))} && {command}\n")
         script.chmod(0o755)
         argv = ["open", "-a", "Terminal", str(script)]
     elif sys.platform == "win32":
@@ -77,6 +77,20 @@ def _open(ctx, command):
         argv = [term, "-e", "sh", "-c", f"unset {' '.join(names)}; {command}"]  # a shared terminal server ignores our env
     proc = subprocess.Popen(argv, cwd=ctx.root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return None if sys.platform == "darwin" and proc.wait() else argv[0]  # 'open' returns at once; a sandbox can fail it
+
+
+def sandboxed(env=None):
+    """macOS only: is this process under a sandbox (CODEX_SANDBOX, ADE_SANDBOX, or libSystem sandbox_check on our pid)? False when unreadable."""
+    if sys.platform != "darwin":
+        return False
+    env = os.environ if env is None else env
+    if env.get("CODEX_SANDBOX") or env.get("ADE_SANDBOX"):
+        return True
+    try:
+        import ctypes
+        return ctypes.CDLL("/usr/lib/libSystem.B.dylib").sandbox_check(os.getpid(), None, 0) != 0
+    except (OSError, AttributeError, ValueError):
+        return False
 
 
 def strip(ctx, env=None, launch=None):
@@ -93,6 +107,8 @@ def strip(ctx, env=None, launch=None):
     try:
         if on(ctx) == "herdr" or orca.reachable():
             return board(ctx)
+        if sandboxed(env):  # open -a Terminal would raise macOS's "Sandbox is not allowed to open documents" dialog
+            return print(f"cockpit: sandboxed, no terminal opened; run in another one: {command}")
         pidfile = ctx.root / ".ade" / "cockpit.pid"
         try:
             word = pidfile.read_text().split()

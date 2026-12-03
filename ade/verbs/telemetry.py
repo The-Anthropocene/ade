@@ -8,7 +8,7 @@ import math
 import os
 from datetime import datetime, timedelta, timezone
 
-from ade import burn, config, providers, records, telemetry
+from ade import burn, config, decisions, providers, records, telemetry
 
 PLAN_PRICE = dict(zip(telemetry.PLANS, (200, 100, 20)))  # in PLANS order; monthly US dollars: the [usage] plan_price defaults
 
@@ -53,7 +53,7 @@ def flights(ctx):
 def outcomes(ctx, since):
     # Records only; the meant-for split is whom [conduct] answerer meant the question for when it was raised.
     from ade.stages import land
-    from ade.verbs import decide, digest
+    from ade.verbs import digest
     at = since.isoformat(timespec="seconds")
     first = {r["id"]: r["at"] for r in reversed(records.read(ctx, "card", archive=True)) if r.get("status") == "landed"}
     won = {c for c, t in first.items() if t >= at}
@@ -61,7 +61,7 @@ def outcomes(ctx, since):
     won -= undone
     qs = [d for d in records.merged(ctx, "decision").values() if d.get("kind") == "question"]
     redone = {d["card"] for d in qs if d.get("card") in won and land.rework_note(d) is not None}
-    parked = {d["card"] for d in decide.unsettled(ctx) if d.get("rec") == "retry" and decide.state(d) == "open"}
+    parked = {d["card"] for d in decisions.unsettled(ctx) if d.get("rec") == "retry" and decisions.state(d) == "open"}
     ans = [d for d in qs if d.get("answered", "") >= at[:10]]
     agent, inside = sum(d.get("answerer") == "agent" for d in ans), sum(d.get("by") == "agent" for d in ans)
     print(f"since {at[:10]}: landed first time {len(won - redone)}, after a rework answer {len(redone)}, reverted {len(undone)}, parked and open {len(parked)}")
@@ -145,6 +145,9 @@ def _row(name, t, share=None, ctx=None, got=None):
 
 
 def run(args, cwd):
+    root = config.main_worktree(cwd)
+    if args.week and not (root and (root / "ade.toml").is_file()):
+        return burn.run(config.load_at(cwd, own=False), args, bare=True) or 0  # before ade init: reads transcripts, writes nothing
     ctx = config.load(cwd)
     if args.action == "export":
         out, spans, points = telemetry.export(ctx)

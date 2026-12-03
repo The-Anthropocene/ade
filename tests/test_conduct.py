@@ -8,8 +8,8 @@ from datetime import timedelta
 from unittest import mock
 
 from ade import config, route  # noqa: F401  (route imported so the graph records coverage)
-from ade import records, stages
-from ade.verbs import conduct, decide
+from ade import decisions, records, stages
+from ade.verbs import conduct
 from tests.helpers import FixtureCase
 
 
@@ -177,8 +177,8 @@ class ConductTest(FixtureCase):
         self.assertEqual(q["deadline"], (reset - timedelta(days=1)).isoformat())
         self.assertEqual(q["answerer"], "agent")  # the field `telemetry --outcomes` counts "meant for the agent" from
         self.assertTrue(conduct.waiting(ctx, card))
-        self.assertEqual(decide.state(q, reset - timedelta(days=1)), "open")
-        self.assertEqual(decide.state(q, reset), "defaulted")
+        self.assertEqual(decisions.state(q, reset - timedelta(days=1)), "open")
+        self.assertEqual(decisions.state(q, reset), "defaulted")
 
     def test_a_script_that_drifted_from_its_verb_fails_the_check(self):
         self.install()
@@ -245,7 +245,7 @@ class ConductTest(FixtureCase):
         q = next(d for d in records.merged(ctx, "decision").values() if d.get("rec") == "land")
         self.assertEqual((q["default"], q["card"]), ("", "c1"))
         self.assertNotEqual(records.merged(ctx, "card")["c1"].get("status"), "landed")
-        self.assertEqual(decide.state(q, records.today() + timedelta(days=7)), "open")
+        self.assertEqual(decisions.state(q, records.today() + timedelta(days=7)), "open")
         self.assertTrue(conduct.waiting(ctx, records.merged(ctx, "card")["c1"]))
         # Also guards: an answer that is neither 'land' nor 'rework: TEXT' (a bare 'rework') keeps the card down and
         # a loop on it does not land it, but asks again.
@@ -265,7 +265,8 @@ class ConductTest(FixtureCase):
         self.assertEqual([s[:2] for s in stops], [("build", "advance"), ("review", "advance"), ("test", "advance"), ("land", "wait")])
         self.assertEqual(stops[0][2], "rework: name the units")
         q = next(d for d in records.merged(ctx, "decision").values() if d.get("rec") == "land" and "answer" not in d)
-        self.assertEqual(self.ade("decide", "--answer", q["id"], "land")[0], 0)
+        with mock.patch("os.isatty", return_value=True):  # a person answers at a terminal; an unplaced answer never lands (c1227)
+            self.assertEqual(self.ade("decide", "--answer", q["id"], "land")[0], 0)
         ctx = config.load(str(self.repo))
         self.assertFalse(conduct.waiting(ctx, records.merged(ctx, "card")["c1"]))
         code, out = self.ade("land", "c1")  # also guards that the land verb calls the land stage's function

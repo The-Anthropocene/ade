@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import date, datetime, timedelta, timezone
 
 from ade import host
@@ -171,6 +172,20 @@ def reconcile(ctx, theirs, base=None):
         return {old: new for (t, old), new in moved.items() if t == "card"}
 
 
+def _swap(p, text):
+    # Write a sibling temp file, then replace: a reader or a crash sees the old file or the new, never a torn one.
+    tmp = p.with_name(p.name + ".tmp")
+    host.write(tmp, text)
+    for n in range(10):
+        try:
+            os.replace(tmp, p)
+            return
+        except PermissionError:  # Windows: a reader holds the file open
+            if n == 9:
+                raise
+            time.sleep(0.1)
+
+
 def _pull_local(ctx, text, moved, notes=()):
     # The local file follows the branch: our rows renumbered as the branch was, the other machine's rows added.
     p = _path(ctx)
@@ -181,7 +196,7 @@ def _pull_local(ctx, text, moved, notes=()):
     have = {_line(r) for r in rows}
     rows += [r for r in map(json.loads, filter(str.strip, text.splitlines())) if _line(r) not in have]
     _drop(p)
-    host.write(p, "".join(map(_line, rows + list(notes))))
+    _swap(p, "".join(map(_line, rows + list(notes))))
     _drop(p)
 
 
@@ -217,7 +232,7 @@ def prune(ctx, days=30):
             with open(_archive(ctx), "a", encoding="utf-8") as a:  # first, so a failure loses nothing
                 a.write("".join(gone))
             _drop(p)
-            host.write(p, "".join(keep))
+            _swap(p, "".join(keep))
             _drop(p)
         return len(lines) - len(keep)
 

@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ade import records
+from ade import decisions, records
 from ade.gitx import git
 from ade.refuse import refuse
 
@@ -101,8 +101,7 @@ def _answered(ctx, did, _since):
     d = records.merged(ctx, "decision").get(did)
     if d is None:
         refuse("wait.args", f"no decision {did}", "list them with `ade decide --list`")
-    from ade.verbs import decide  # the one rule for whether a question is still open
-    return decide.state(d) in ("answered", "defaulted")
+    return decisions.state(d) in ("answered", "defaulted")
 
 
 def _exit(_ctx, pid, _since):
@@ -136,6 +135,8 @@ def until(ctx, cond, arg=None, bound="30m", lane=None, poll=1.0):
         refuse("wait.args", "stage needs a card and a stage", "`ade wait stage cN build` (lane, build, review, test or land)")
     if cond != "clean" and cond != "time" and not arg:
         refuse("wait.args", f"{cond} needs what to watch", f"`ade wait {cond} <card|id|pid|path>`")
+    if cond == "exit" and not str(arg).isdigit():
+        refuse("wait.args", f"{arg!r} is not a pid", "give the process number: `ade wait exit 1234`")
     end = time.monotonic() + seconds(bound)
     quiet = seconds(f"{ctx.cfg['watch']['stall']}m")
     since = datetime.now(timezone.utc).isoformat(timespec="seconds")

@@ -203,6 +203,24 @@ class InstallTest(FixtureCase):
         lane = json.loads(providers._lane_settings(config.load(self.repo), "c1", str(self.repo)).read_text(encoding="utf-8"))
         self.assertNotIn("Bash(ade push*)", lane["permissions"]["allow"])
 
+    def test_first_init_keeps_the_repos_own_rules_in_ade_toml_and_settings(self):
+        # Guards: a repo's own settings.json rules are never lost to a first init, nor to the next one.
+        sp = self.repo / ".claude/settings.json"
+        sp.parent.mkdir(exist_ok=True)
+        sp.write_text(json.dumps({"permissions": {"allow": ["Bash(make *)"], "deny": ["Bash(curl *)"]}}))
+        (self.repo / "ade.toml").unlink(missing_ok=True)
+        for n in (1, 2):
+            code, out = self.ade("init", "--yes", "--no-commit")
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("removing", out)
+            self.assertEqual(("keeping 2" in out), n == 1, out)
+            perms = json.loads(sp.read_text())["permissions"]
+            self.assertIn("Bash(make *)", perms["allow"])
+            self.assertIn("Bash(curl *)", perms["deny"])
+        cfg = config.load(self.repo)
+        self.assertEqual(cfg.cfg["permissions"]["allow"]["Bash(make *)"], "kept from .claude/settings.json")
+        self.assertIn("Bash(curl *)", cfg.cfg["permissions"]["deny"])
+
     def test_secrets_become_claude_read_and_grep_denies(self):
         # Guards the contract: every [guards] secrets glob is denied to Claude Code's Read and Grep, a rerun changes
         # nothing, and uninstall takes out exactly those rules.

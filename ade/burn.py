@@ -5,6 +5,7 @@
 # writes: -
 import json
 import os
+import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 from ade import records, telemetry
 from ade.refuse import refuse
 
+PLAIN = re.compile(r"claude-(opus|sonnet|haiku|fable)-\d+(-\d+)*(-\d{8})?(\[1m\])?")  # a family id; any other id is named in the burn
 SURFACE = {"cli": "terminal", "claude-desktop": "desktop", "sdk-cli": "headless/SDK", "sdk-ts": "headless/SDK", "sdk-py": "headless/SDK"}
 BLIND = "not visible here: cloud sessions, claude.ai, other machines"
 
@@ -41,10 +43,10 @@ def _json(line, *needles):
         return r if isinstance(r, dict) else None
 
 
-def rows(ctx, since, info=None, until=None):
+def rows(ctx, since, info=None, until=None, bare=False):
     """One dict per API message (Claude: once per message id and request id) or Codex token delta since `since`."""
     cfg = Path(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"))
-    lanes, nrepos = telemetry.lane_calls(ctx)
+    lanes, nrepos = ([], 0) if bare else telemetry.lane_calls(ctx)
     seen, out = {}, []
     if info is not None:
         info["lane_repos"] = nrepos
@@ -60,7 +62,7 @@ def rows(ctx, since, info=None, until=None):
             seen[key].update({k: max(seen[key][k], _n(u, k)) for k in telemetry.KINDS})
             continue
         lane = any(end - timedelta(seconds=w + 5) <= at <= end + timedelta(seconds=5) for end, w in lanes if end)
-        seen[key] = {"day": at.astimezone(timezone.utc).date().isoformat(), "model": str(m.get("model", "?")),
+        seen[key] = {"at": at, "day": at.astimezone(timezone.utc).date().isoformat(), "model": str(m.get("model", "?")),
                      "surface": "ADE lanes" if lane else SURFACE.get(r.get("entrypoint"), r.get("entrypoint") or "other"),
                      "thread": "subagent" if r.get("isSidechain") else "main", "priced": True,
                      **{k: _n(u, k) for k in telemetry.KINDS}}
@@ -81,7 +83,7 @@ def rows(ctx, since, info=None, until=None):
             prev.update(now)
             d["tokens_in"] -= d["cache_read"]  # codex counts cached tokens inside input
             if since <= at <= (until or at) and min(d.values()) >= 0 and any(d.values()):
-                out.append({"day": at.astimezone(timezone.utc).date().isoformat(), "model": "codex", "surface": "codex",
+                out.append({"at": at, "day": at.astimezone(timezone.utc).date().isoformat(), "model": "codex", "surface": "codex",
                             "thread": "main", "priced": False, **d})
     return out
 
@@ -112,29 +114,37 @@ def _card_totals(ctx, start, until):
     return out
 
 
-def week(ctx, since=None, until=None):
+def week(ctx, since=None, until=None, bare=False):
     """The burn as plain data: the same dict is printed and dumped as JSON; given `until`, as it stood then."""
     until = until if not until or until.tzinfo else until.replace(tzinfo=timezone.utc)
     now = until or datetime.now(timezone.utc)
-    reset = (_meter_at(ctx, "claude", until) if until else telemetry._reading(ctx, "claude"))[3]
+    reset = None if bare else (_meter_at(ctx, "claude", until) if until else telemetry._reading(ctx, "claude"))[3]
     start = since or (now - timedelta(days=7) if until else None) or (telemetry._when(reset) - timedelta(days=7) if reset and telemetry._when(reset) else None) or now - timedelta(days=7)
     start = start if start.tzinfo else start.replace(tzinfo=timezone.utc)
     info = {}
-    m, data = telemetry._model(ctx), rows(ctx, start, info, until)
+    m, data = telemetry._model(ctx), rows(ctx, start, info, until, bare)
     days = max((now - start).total_seconds() / 86400, 1)
     for r in data:
         r["tokens"] = sum(r[k] for k in telemetry.KINDS)
-        r["points"] = round(telemetry.points(ctx, r, m) * 100, 3) if r["priced"] else 0.0
+        r["points"] = telemetry.points(ctx, r, m) * 100 if r["priced"] else 0.0
     def by(key):
         t = defaultdict(lambda: dict.fromkeys(("tokens", "points", *telemetry.KINDS), 0))
         for r in data:
             for k in ("tokens", "points", *telemetry.KINDS):
                 t[r[key]][k] += r[k]
         return {n: {k: round(v, 3) for k, v in sorted(t[n].items())} for n in sorted(t)}
+    odd = {}
+    for r in data:
+        if r["priced"] and not PLAIN.fullmatch(r["model"]):
+            e = odd.setdefault(r["model"], {"model": r["model"], "first_seen": r["at"], "last_seen": r["at"], "tokens": 0,
+                                            "priced_as": next((k for k in ("sonnet", "haiku", "fable") if k in r["model"].lower()), "opus")})
+            e.update(first_seen=min(e["first_seen"], r["at"]), last_seen=max(e["last_seen"], r["at"]), tokens=e["tokens"] + r["tokens"])
+    odd = [{**e, "first_seen": e["first_seen"].isoformat(timespec="seconds"), "last_seen": e["last_seen"].isoformat(timespec="seconds")} for _, e in sorted(odd.items())]
     cards = {c: {"calls": t["calls"], "tokens": sum(t[k] for k in telemetry.KINDS), "wall_s": round(t["wall_s"], 1)}
-             for c, t in sorted(_card_totals(ctx, start, until).items(), key=lambda x: -sum(x[1][k] for k in telemetry.KINDS))}
-    total = {k: round(sum(r[k] for r in data), 3) for k in ("tokens", "points", *telemetry.KINDS)}
-    meters = {n: {"state": s, "week": w, "five_hour": f} for n in ("claude", "codex") for s, w, f in [(_meter_at(ctx, n, until) if until else telemetry.reading(ctx, n))[:3]] if s != "none"}
+             for c, t in sorted(({} if bare else _card_totals(ctx, start, until)).items(), key=lambda x: -sum(x[1][k] for k in telemetry.KINDS))}
+    full = {k: sum(r[k] for r in data) for k in ("tokens", "points", *telemetry.KINDS)}
+    total = {k: round(v, 3) for k, v in full.items()}
+    meters = {n: {"state": s, "week": w, "five_hour": f} for n in ("claude", "codex") if not bare for s, w, f in [(_meter_at(ctx, n, until) if until else telemetry.reading(ctx, n))[:3]] if s != "none"}
     cl = meters.get("claude", {})
     gap = cl.get("week") if cl.get("state") == "ok" else None
     rs = telemetry._when(reset) if reset else None
@@ -142,9 +152,9 @@ def week(ctx, since=None, until=None):
     span = bool(since) and wk is None
     if span:
         gap = None
-    gap_rows = [r for r in data if wk is None or r["day"] >= wk.astimezone(timezone.utc).date().isoformat()]
+    gap_rows = [r for r in data if wk is None or r["at"] >= wk]
     from_week = wk.date().isoformat() if wk and wk > start else None
-    rdg = [r for r in telemetry.readings(ctx) if not until or (telemetry._when(r["seen"]) or until) <= until]
+    rdg = [r for r in ([] if bare else telemetry.readings(ctx)) if not until or (telemetry._when(r["seen"]) or until) <= until]
     seen = max((r["seen"] for r in rdg if r["provider"] == "claude" and "week" in r), default=None)
     mbd = {}  # per provider and UTC day: the last weekly reading, and whether the day crossed a weekly reset
     for r in rdg:
@@ -162,9 +172,10 @@ def week(ctx, since=None, until=None):
             last = e["resets"][-1]
     mbd = {n: {d: {"week": e["week"], "reset": e["reset"], "fell_without_reset": bool(i and not e["reset"] and e["week"] < v[sorted(v)[i - 1]]["week"])}
                for i, (d, e) in enumerate(sorted(v.items()))} for n, v in sorted(mbd.items())}
-    return {"meter_by_day": mbd, "since": start.isoformat(timespec="seconds"), "days": round(days, 2), "total": total,
-            "per_day_average": {k: round(v / days, 3) for k, v in total.items()},
-            "by_day": by("day"), "by_surface": by("surface"), "by_thread": by("thread"), "by_model": by("model"), "by_card": cards,
+    extra = {"plan": ctx.cfg["usage"]["plan"], "until": now.isoformat(timespec="seconds")} if bare else {}
+    return {**extra, "meter_by_day": mbd, "since": start.isoformat(timespec="seconds"), "days": round(days, 2), "total": total,
+            "per_day_average": {k: round(v / days, 3) for k, v in full.items()},
+            "by_day": by("day"), "by_surface": by("surface"), "by_thread": by("thread"), "by_model": by("model"), "unrecognised_models": odd, "by_card": cards,
             "by_class": {k: total[k] for k in telemetry.KINDS}, "meters": meters,
             "meter_seen": seen if cl and cl["state"] != "ok" else None,
             "priced_vs_meter_points": None if gap is None else round(gap * 100 - sum(r["points"] for r in gap_rows), 3),
@@ -174,11 +185,16 @@ def week(ctx, since=None, until=None):
 
 def show(d):
     t, a = d["total"], d["per_day_average"]
+    if "plan" in d:  # no ade.toml: a read-only look on the kit template's defaults
+        print(f"window {d['since']} to {d['until']}; covers this machine's Claude Code and Codex transcripts")
+        print(f"points assume the template's [usage] plan {d['plan']} (an estimate); per-card figures need `ade init`")
     print(f"since {d['since'][:10]} ({d['days']} days): {t['tokens']} tokens, {t['points']:.1f} points; per day {a['tokens']:.0f} tokens, {a['points']:.1f} points")
     for title, key in (("day", "by_day"), ("surface", "by_surface"), ("thread", "by_thread"), ("model", "by_model")):
         print(f"by {title}:")
         for n, v in d[key].items():
             print(f"  {n:<22} {v['tokens']:>12} tokens {v['points']:>8.1f} points")
+    for e in d["unrecognised_models"]:
+        print(f"unrecognised model {e['model']}: {e['first_seen']} to {e['last_seen']}, {e['tokens']} tokens, priced as {e['priced_as']}")
     print("by card (ADE lane calls only):")
     for c, v in d["by_card"].items():
         print(f"  {c:<22} {v['calls']:>5} calls {v['tokens']:>12} tokens {v['wall_s'] / 60:>8.1f} min")
@@ -203,8 +219,8 @@ def show(d):
     print(d["blind"])
 
 
-def run(ctx, args):
+def run(ctx, args, bare=False):
     if (args.since or args.until or args.json) and not args.week:
         refuse("burn-args", "--json, --since and --until go with --week", "run ade telemetry --week [--json] [--since ISO] [--until ISO]")
-    d = week(ctx, args.since, args.until)
+    d = week(ctx, args.since, args.until, bare)
     print(json.dumps(d, indent=1, sort_keys=True)) if args.json else show(d)

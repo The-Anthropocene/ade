@@ -1,5 +1,5 @@
 # id: ade.stages.land
-# what: land stage: (a lane left mid-merge with trunk: every path resolved and staged, it commits the merge, reviews and tests that tree; else it names the files and the cure), (a land conflict or backstop stop merges trunk into the lane itself, naming only the files still unmerged, never the graph out file, which it renders on the merged tree and stages), (catch_up merges with --autostash: an uncommitted edit rides across, a conflicting one stays in the stash with the cure printed; a red suite whose reset the edit blocks says trunk is still on the merge, the files and the cure), (--catch-up: stops on a card lower in a stack, naming the top branch to catch up instead; else a landed card's (whatever [git] push says) remote ade/<card> gets fetched trunk merged in, in a scratch worktree, suite run, pushed as a fast-forward, a landed row with caught_up_from appended), (a card already landed under push = "pr" whose ade/<card> is missing on a reachable remote and whose commit is not in the fetched remote trunk is shipped again), clear land-* scratch worktrees over an hour old and prune git's worktree list (inside land.lock), stop a lane that changed a [land] ask path (or held by loop --hold-land, its question naming the card's paths) until a person answers land (a 'rework: TEXT' answer sends it back to build, then asks again), stop a lane that changed a [protected] path unless it is exactly what ade init renders (a lane that changes ade/install.py renders with its own copy, and then waits for a person's land, never an agent's), check what [graph] require asks for (noting the rest) and that the route still binds, merge one card at a time (main moved by another commit during the merge: no reset, no push, the arrivals named), note files outside the card's paths per [land] strays (each tagged deletes, adds or changes, deletions first), rerun reached tests if main moved under the lane, verdict and outcome, carry main's reds, net lines per component, then push (never a rehearsal's landing); under push = "pr" also read earlier ade/<card> PRs with gh, read-only, and carry an open one with a failed check or CHANGES_REQUESTED as a residuals row
+# what: land stage: (with [land] github_approval on and push = "pr", a held card pushes ade/<card>, opens its PR, and a human GitHub APPROVED review other than the pusher answers its land question, by = person with the reviewer; never for a protected path),(a lane left mid-merge with trunk: every path resolved and staged, it commits the merge, reviews and tests that tree; else it names the files and the cure), (a land conflict or backstop stop merges trunk into the lane itself, naming only the files still unmerged, never the graph out file, which it renders on the merged tree and stages), (catch_up merges with --autostash: an uncommitted edit rides across, a conflicting one stays in the stash with the cure printed; a red suite whose reset the edit blocks says trunk is still on the merge, the files and the cure), (--catch-up: stops on a card lower in a stack, naming the top branch to catch up instead; else a landed card's (whatever [git] push says) remote ade/<card> gets fetched trunk merged in, in a scratch worktree, suite run, pushed as a fast-forward, a landed row with caught_up_from appended), (a card already landed under push = "pr" whose ade/<card> is missing on a reachable remote and whose commit is not in the fetched remote trunk is shipped again), clear land-* scratch worktrees over an hour old and prune git's worktree list (inside land.lock), stop a lane that changed a [land] ask path (or held by loop --hold-land, its question naming the card's paths) until a person answers land (a 'rework: TEXT' answer sends it back to build, then asks again), stop a lane that changed a [protected] path unless it is exactly what ade init renders (a lane that changes ade/install.py renders with its own copy, and then waits for a person's land, never an agent's), check what [graph] require asks for (noting the rest) and that the route still binds, merge one card at a time (main moved by another commit during the merge: no reset, no push, the arrivals named), note files outside the card's paths per [land] strays (each tagged deletes, adds or changes, deletions first), rerun reached tests if main moved under the lane, verdict and outcome, carry main's reds, net lines per component, then push (never a rehearsal's landing); under push = "pr" also read earlier ade/<card> PRs with gh, read-only, and carry an open one with a failed check or CHANGES_REQUESTED as a residuals row
 # cmd: -
 # reads: .ade/records.jsonl, lane worktree
 # writes: .ade/records.jsonl (a no-default land question, verdict, outcome (with each card proof's cmd, rc and output sha256; fail_proof when [tests] fail_proof is on; new literal pins per test file; adjusted: tests changed twice without their code; outside when the lane changes files outside the card), test_adjusted (card, test), card, residual), main branch (merge), the remote when [git] push = "land" (or "pr": records, ade/<card> and a pull request), moves .ade/lanes/<card>.log to .ade/logs/ (newest 20 kept)
@@ -65,7 +65,7 @@ def unbound(lp):
     itself is checked by its own code, so a verb renamed in the lane is read as renamed (ARCHITECTURE.md 12.6)."""
     kit = lp if (lp / "ade" / "cli.py").is_file() and (lp / graph.ROUTE).is_file() else KIT
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(kit), os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep)}
-    r = subprocess.run([sys.executable, "-m", "ade", "conduct", "--check"], cwd=lp, capture_output=True, text=True, env=env)
+    r = subprocess.run([sys.executable, "-m", "ade", "conduct", "--check"], cwd=lp, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
     return (r.stdout + r.stderr).strip() if r.returncode else ""
 
 
@@ -98,9 +98,22 @@ def own_generator(ctx, c, lp):
     src = lp / GENERATOR
     if not src.is_file() or GENERATOR not in git(ctx.root, "diff", "--name-only", "--no-renames", f"{main(ctx)}...{branch(c['id'])}").splitlines():
         return None
+    import ade
     spec = importlib.util.spec_from_file_location(f"_lane_install_{c['id']}", src)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    seen, path = set(sys.modules), list(ade.__path__)
+    ade.__path__.append(str(lp / "ade"))  # `from ade import X` finds an X only the lane has
+    try:
+        spec.loader.exec_module(mod)
+    except Exception as e:
+        refuse("land.unproven", f"the lane's {GENERATOR} does not load here: {type(e).__name__}: {e}",
+               f"fix the import in {lp / GENERATOR}, then `ade loop {c['id']}`")
+    finally:
+        ade.__path__[:] = path
+        for k in set(sys.modules) - seen:  # the running kit's modules stay as they were
+            del sys.modules[k]
+            if k.startswith("ade.") and k.count(".") == 1:
+                vars(ade).pop(k[4:], None)  # the import also bound the lane's module as an attribute of ade
     return mod
 
 
@@ -114,13 +127,40 @@ def unrendered(ctx, lp, hit, c=None):
     return [p for p in hit if p == "ade.toml" or p not in want or not (lp / p).is_file() or host.read(lp / p) != want[p]]
 
 
-REWORK = "ade decide --answer {id} land (or \"rework: TEXT\" to send the lane back to the builder with TEXT)"
+REWORK = ("a person answers at their own terminal: ade decide --answer {id} land (or \"rework: TEXT\" to send the lane back to the builder with TEXT); "
+          "an agent's answer counts only if the person set [conduct] answerer = \"agent\"")
 
 
 def rework_note(d):
     """The TEXT of a land question answered 'rework: TEXT' (build rebuilds the lane with it), else None."""
     head, sep, text = d.get("answer", "").partition(":")
     return text.strip() if d.get("rec") == "land" and sep and head.strip().lower() == "rework" else None
+
+
+def approver(ctx, c):
+    """[git] push = "pr", gh present: push ade/<card> (never forced), open its PR if none, and return the login of a
+    human account other than the one gh pushes with whose latest review is APPROVED; None otherwise (and with no gh)."""
+    gh, name, head = shutil.which("gh"), ctx.cfg["git"]["remote"], branch(c["id"])
+    if not gh or ctx.cfg["git"]["push"] != "pr":
+        return None
+
+    def run(*a, **k):
+        return subprocess.run([gh, *a], cwd=ctx.root, capture_output=True, text=True, encoding="utf-8", **k)
+    if git(ctx.root, "push", "-q", name, f"{head}:refs/heads/{head}", check=False, env=push.QUIET).returncode:
+        return None
+    if run("pr", "view", head, "--json", "number").returncode:
+        run("pr", "create", "--base", main(ctx), "--head", head, "--title", f"{c['id']}: {c['title'].split('. ')[0][:72]}",
+            "--body-file", "-", input=f"{c['title']}\n\nDone when: {c.get('done', '')}")
+    n, me = run("pr", "view", head, "--json", "number", "--jq", ".number"), run("api", "user", "--jq", ".login")
+    if n.returncode or me.returncode:
+        return None
+    r = run("api", "--paginate", f"repos/{{owner}}/{{repo}}/pulls/{n.stdout.strip()}/reviews", "--jq",
+            '.[] | select(.state != "COMMENTED") | [.user.login, .user.type, .state] | @tsv')
+    last = {}
+    for line in r.stdout.splitlines() if not r.returncode else []:
+        who, kind, state = line.split("\t")
+        last[who] = (kind, state)
+    return next((w for w, (k, st) in last.items() if k == "User" and st == "APPROVED" and w != me.stdout.strip()), None)
 
 
 def asked(ctx, c):
@@ -145,15 +185,24 @@ def asked(ctx, c):
     own = [p for p in names if matches(p, ctx.cfg["protected"]["paths"]) and p != "ade.toml"] if (lp / ".git").exists() and own_generator(ctx, c, lp) else []
     if own:  # rendered by the lane's own generator: a person's answer only, never an agent's
         hit, agent_ok = hit + [p for p in own + [GENERATOR] if p not in hit], False
-    if not hit or any(d.get("answer", "").lower().startswith("land") and (agent_ok or d.get("by") != "agent") for d in mine):
+    if not hit or any(d.get("answer", "").lower().startswith("land") and (agent_ok or d.get("by") == "person") for d in mine):
         return None
     why = (f"{c['id']} held by --hold-land: lands only on an answer to its question" if held
            else f"{c['id']} touches {hit[0]}, which lands only on an answer to its question")
+    if any(d.get("answer", "").lower().startswith("land") for d in mine):
+        why += "; the land answer was not stamped by a person (agent, unknown or unstamped): a person runs `ade decide --answer QID land` at a terminal"
     if q is None:
         q = records.append(ctx, "decision", {"text": why, "paths": list(hit), "kind": "question", "rec": "land",
                                              "default": "", "deadline": records.today().isoformat(), "card": c["id"],
                                              **({"held": True} if held else {}),
                                              **({"answerer": "agent"} if ctx.cfg.get("conduct", {}).get("answerer") == "agent" else {})}, prefix="d")
+    # [land] github_approval (off by default): a person's GitHub approval of the card's PR answers it, never for a protected path
+    on = ctx.cfg["land"].get("github_approval", False) and not any(matches(p, ctx.cfg["protected"]["paths"]) for p in hit)
+    who = approver(ctx, c) if on else None
+    if who:
+        records.append(ctx, "decision", {"id": q["id"], "answer": "land", "answered": records.today().isoformat(),
+                                         "by": "person", "reviewer": who})
+        return None
     return Result("wait", why if held else f"{why} ([land] ask)", REWORK.format(id=q["id"]))
 
 
@@ -187,7 +236,7 @@ def follow_prs(ctx, cid):
             continue
         try:
             r = subprocess.run([gh, "pr", "view", head, "--json", "state,statusCheckRollup,reviewDecision"],
-                               cwd=ctx.root, capture_output=True, text=True, timeout=30)
+                               cwd=ctx.root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
             d = json.loads(r.stdout) if not r.returncode else {}
             failed = any(x.get("conclusion") in ("FAILURE", "TIMED_OUT") for x in d.get("statusCheckRollup") or [])
         except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
@@ -204,7 +253,7 @@ def pins(src):
         return (isinstance(n, ast.Constant) and type(n.value) is int and n.value >= 100) or (isinstance(n, (ast.List, ast.Tuple)) and len(n.elts) >= 3)
     try:
         nodes = list(ast.walk(ast.parse(src)))
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
         return None
     n = 0
     for x in nodes:
@@ -710,6 +759,13 @@ def run(ctx, c, catch=False):
     ask = asked(ctx, c)
     if ask:
         return ask
+    # An open question on the card holds it: a passed deadline is no approval. Land questions are asked()'s;
+    # conduct's own park questions (rec "retry") are answered by flying the card again.
+    open_q = next((d for d in records.merged(ctx, "decision").values() if d.get("card") == c["id"] and d.get("kind") == "question"
+                   and d.get("rec") not in ("land", "retry") and "answer" not in d and not d.get("retired")), None)
+    if open_q:
+        return Result("wait", f"{c['id']} has an open question {open_q['id']}: {open_q.get('text', '')}",
+                      f"ade decide --answer {open_q['id']} TEXT")
     paths = touched(ctx, c)  # once: every check below reads the lane diff from this list
     out = review.strays(ctx, c, paths)
     mode = ctx.cfg["land"]["strays"]
@@ -809,8 +865,11 @@ def run(ctx, c, catch=False):
         reds = carry(ctx, c, t, main_sha)
         lane.unshare(ctx, lp)
         # Forced: the lane's commits are merged, and what is left in it is what its tests wrote (a log, a cache).
-        git(ctx.root, "worktree", "remove", "--force", str(lp))
-        git(ctx.root, "branch", "-q", "-d", branch(c["id"]))
+        # A lane git cannot remove (on Windows, a terminal open in it) must not stop the push: say which folder to delete.
+        if git(ctx.root, "worktree", "remove", "--force", str(lp), check=False).returncode == 0:
+            git(ctx.root, "branch", "-q", "-d", branch(c["id"]))
+        else:
+            print(f"note: git could not remove the lane folder {lp}; delete it by hand")
         keep_log(ctx, c["id"])
         summary = " ".join(f"{k} {v:+d}" for k, v in net.items()) or "no line changes"
         if not budget.off(ctx):

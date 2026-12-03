@@ -75,7 +75,8 @@ lines = 200
 [budgets.components.verbs]
 globs = ["ade/verbs/__init__.py", "ade/verbs/card.py", "ade/verbs/decide.py", "ade/verbs/status.py",
          "ade/verbs/budget.py", "ade/verbs/graph.py", "ade/verbs/land.py", "ade/verbs/push.py", "ade/budget.py",
-         "ade/verbs/parts.py", "ade/parts.py", "ade/parts.toml", "ade/verbs/digest.py", "ade/verbs/config.py"]
+         "ade/verbs/parts.py", "ade/parts.py", "ade/parts.toml", "ade/verbs/digest.py", "ade/verbs/config.py",
+         "ade/decisions.py"]
 lines = 1250
 
 [budgets.components.install]
@@ -104,7 +105,7 @@ globs = ["ade/telemetry.py", "ade/verbs/telemetry.py", "ade/meter.json", "ade/bu
 lines = 900
 
 [budgets.components.cockpit]
-globs = ["ade/verbs/cockpit.py", "ade/verbs/watch.py", "ade/orca.py", "ade/home.py", "ade/mods/*"]
+globs = ["ade/verbs/cockpit.py", "ade/verbs/watch.py", "ade/orca.py", "ade/display.py", "ade/herdr.py", "ade/home.py", "ade/mods/*"]
 lines = 600
 
 [budgets.components.rehearse]

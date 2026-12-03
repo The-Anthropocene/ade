@@ -20,7 +20,7 @@ def prepare(root, names):
 def _names(name, text):
     try:
         tree = ast.parse(text)
-    except SyntaxError:
+    except (SyntaxError, MemoryError, RecursionError):
         return []
     pkg = _module(name) if name.endswith("__init__.py") else _module(name).rpartition(".")[0]
     out = []

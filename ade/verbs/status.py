@@ -8,10 +8,10 @@ import sys
 import time
 from pathlib import Path
 
-from ade import config, gitx, parts, records, wait
+from ade import config, decisions, gitx, parts, records, wait
 from ade.refuse import Refusal
 from ade import telemetry as telemetry_core
-from ade.verbs import card, cockpit, decide, digest, telemetry
+from ade.verbs import card, cockpit, digest, telemetry
 
 
 def add(p):
@@ -124,7 +124,7 @@ def line(ctx):
     shown = [card.shown(ctx, c) for c in records.merged(ctx, "card").values()]
     journal = records.read(ctx, "journal")
     last = f" · last {journal[-1]['card']} {cockpit.stage_outcome(journal[-1])}" if journal else ""
-    qs = len(decide.queue(ctx)) + len(decide.waiting(ctx))
+    qs = len(decisions.queue(ctx)) + len(decisions.waiting(ctx))
     meters = telemetry.meter_text(ctx)
     off = sorted(parts.off(ctx.cfg))  # overrides stay visible
     return (f"ade · {ctx.root.name} · {shown.count('open')} open{' · %d held' % shown.count('held') if 'held' in shown else ''}{f' · {qs} to decide: ade decide --desk' if qs else ''}{last}"

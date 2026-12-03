@@ -8,9 +8,9 @@ import re
 import sys
 from datetime import date, datetime, timedelta, timezone
 
-from ade import config, gitx, records
+from ade import config, decisions, gitx, records
 from ade.refuse import refuse
-from ade.verbs import budget, decide
+from ade.verbs import budget
 
 MAX = 10
 
@@ -31,7 +31,9 @@ def idle(ctx, hours=3.0):
 def idle_line(ctx, hours=3.0):
     """One line when the board has been idle for `hours`, else ''. Only reports."""
     hit, since, _, _ = idle(ctx, hours)
-    return f"idle: no card in flight for {hours:g}h (since {since or 'never'})" if hit else ""
+    if not hit:
+        return ""
+    return f"idle: no card in flight for {hours:g}h (since {since})" if since else "idle: no card has flown yet"
 
 
 def reverted(ctx, since):
@@ -83,8 +85,12 @@ def run(args, cwd):
         except ValueError:
             print(f"ade: cannot read HOURS {args.idle!r}; use --idle 3 (a number of hours, 0 or more)", file=sys.stderr)
             return 2
-        hit, since, ago, opened = idle(config.load(cwd), hours)
-        print(json.dumps({"idle": hit, "since": since, "hours": ago, "open": opened}))
+        ctx = config.load(cwd)
+        hit, since, ago, opened = idle(ctx, hours)
+        held = max(records.read(ctx, "hold"), key=lambda r: r["at"], default=None)
+        waits = {"kind": held.get("kind"), "waits_on": held.get("waits_on")} if held else None
+        source = "journal" if records.read(ctx, "journal") else "none"  # a fresh clone's ade-records carries no journal
+        print(json.dumps({"idle": hit, "since": since, "hours": ago, "open": opened, "waits": waits, "source": source}))
         return 1 if hit else 0
     try:
         day = date.fromisoformat(args.day) if args.day else records.today()
@@ -98,9 +104,9 @@ def run(args, cwd):
     qs = [d for d in records.merged(ctx, "decision").values() if "deadline" in d]
     # A park is dated by when its question was filed: an over-share park's deadline is the reset's eve, not today.
     filed = {r["id"] for r in records.read(ctx, "decision", archive=True) if r.get("card") and r["at"][:10] == iso}
-    out += [f"parked {d['card']}: {decide.line(d, day)}" for d in qs if d["id"] in filed]
-    out += [f"defaulted {decide.line(d, day)}" for d in qs
-            if decide.state(d, day) == "defaulted" and d["deadline"] == yesterday]
+    out += [f"parked {d['card']}: {decisions.line(d, day)}" for d in qs if d["id"] in filed]
+    out += [f"defaulted {decisions.line(d, day)}" for d in qs
+            if decisions.state(d, day) == "defaulted" and d["deadline"] == yesterday]
     if len(out) > MAX:
         out = out[:MAX - 1] + [f"...and {len(out) - MAX + 1} more"]
     outs = [r for r in records.read(ctx, "outcome", archive=True) if r["at"][:10] == iso]

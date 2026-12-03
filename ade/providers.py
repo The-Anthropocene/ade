@@ -18,7 +18,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from ade import config, guard, host, install, records, telemetry
+from ade import config, decisions, guard, host, install, records, telemetry
 from ade.refuse import refuse
 
 STAGE = {"builder": "build", "reviewer": "review"}
@@ -106,7 +106,7 @@ PASS_NEVER = ("ANTHROPIC_API_KEY", "*_KEY", "*_TOKEN", "*_SECRET", "CLAUDE_CODE_
 
 # The one key an engine's lane keeps from the host (unless [providers.<engine>] secrets names it); every other
 # *_KEY, *_TOKEN and *_SECRET host variable is dropped for every engine.
-AUTH_ENV = {"claude": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"), "codex": ("OPENAI_API_KEY", "CODEX_API_KEY"), "opencode": ("OPENROUTER_API_KEY",)}
+AUTH_ENV = {"claude": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"), "codex": ("OPENAI_API_KEY", "CODEX_API_KEY"), "opencode": ("OPENROUTER_API_KEY",), "grok": ("XAI_API_KEY", "GROK_CODE_XAI_API_KEY"), "agy": ("GEMINI_API_KEY",)}
 
 
 def _scrubbed(spec, k, name=None):
@@ -327,6 +327,30 @@ def _last_error_event(out):
     return msg
 
 
+def _trim_error(line):
+    """A failure line fit for records (they are pushed): a JSON error keeps name, status, message, retry-after; other text is cut and its secrets masked."""
+    i = line.find("{")
+    try:
+        obj = json.JSONDecoder().raw_decode(line[i:])[0] if i >= 0 else None
+    except ValueError:
+        obj = None
+    if not isinstance(obj, dict):
+        line = re.sub(r"(?i)\b(set-cookie|cookie|authorization|user_id)\b(\W{0,4})[^\n]*", r"\1\2[hidden]", line)
+        return line[:300]
+    keep = {}
+    err = obj.get("error") if isinstance(obj.get("error"), dict) else {}
+    for src in (obj, *(o for o in (err, obj.get("data"), err.get("data")) if isinstance(o, dict))):
+        for k in ("name", "status", "statusCode", "message"):
+            if isinstance(src.get(k), (str, int)):
+                keep[k] = src[k]
+        for h in (src.get("responseHeaders"), src.get("headers")):
+            if isinstance(h, dict):
+                for k, v in h.items():
+                    if str(k).lower() == "retry-after":
+                        keep["retry-after"] = v
+    return json.dumps(keep)[:300]
+
+
 def _keep_stderr(ctx, card, err):
     """Whatever the engine wrote to stderr goes to the lane log after a marker, so `ade watch` shows its warnings."""
     if err and err.strip():
@@ -335,7 +359,7 @@ def _keep_stderr(ctx, card, err):
 
 
 # How each engine takes a role's reasoning effort ([roles.*] effort = { claude = "high" }); unset passes no flag.
-EFFORT_FLAG = {"claude": ["--effort", "{}"], "codex": ["-c", "model_reasoning_effort={}"], "opencode": ["--variant", "{}"]}
+EFFORT_FLAG = {"claude": ["--effort", "{}"], "codex": ["-c", "model_reasoning_effort={}"], "opencode": ["--variant", "{}"], "grok": ["--reasoning-effort", "{}"], "agy": ["--effort", "{}"]}
 
 
 def effort_level(ctx, role, name, card=None):
@@ -450,8 +474,7 @@ def _settings_files(ctx, spec, argv):
 def seats(ctx):
     """`ade config --seats`: per role and engine, what a call is given, spending nothing: the 'config:' line with the
     exact argv, tools, voice and ruling count, env names passed and dropped, and Claude Code's settings files."""
-    from ade.verbs import decide  # here, not at the top: decide imports the stages, which import this module
-    rulings = sum(decide.state(d) == "ruling" for d in records.merged(ctx, "decision").values())
+    rulings = sum(decisions.state(d) == "ruling" for d in records.merged(ctx, "decision").values())
     card, out = {"id": "<card>", "title": "seats", "paths": []}, []
     for role, r in ctx.cfg["roles"].items():
         for name in [n for n in r["models"] if n in ctx.cfg["providers"]]:
@@ -483,8 +506,7 @@ def seats(ctx):
 def call(ctx, role, prompt, cwd, card, *a, **kw):
     """_call, with the card's answered questions not yet delivered appended to the prompt ('a question on this card was
     answered: QUESTION -> ANSWER') and marked delivered (the 'reworked' field) once the call returns."""
-    from ade.verbs import decide
-    qs = decide.undelivered(ctx, card["id"])
+    qs = decisions.undelivered(ctx, card["id"])
     prompt += "".join(f"\n\na question on this card was answered: {d['text']} -> " + (d["answer"] if "answer" in d else f"{d['default']} (the default that applied)") for d in qs)
     out = _call(ctx, role, prompt, cwd, card, *a, **kw)
     for d in qs:
@@ -493,7 +515,7 @@ def call(ctx, role, prompt, cwd, card, *a, **kw):
 
 
 UNHOOKED = {}  # card id -> the engine whose last builder call left no start-hook mark (read by the build stage)
-NAMED = {}  # card id -> True when that engine is already named in a role's models (init has written its hooks)
+NAMED = {}  # card id -> True when a role's provider already is that engine (init has written its hooks)
 BACKGROUNDED = {}  # card id -> jobs whose background_wait ended the last builder call
 
 
@@ -506,11 +528,18 @@ def unhooked(card_id):
         return note
     if name == "codex":
         fix = "accept codex's one-time hook trust"
-    elif NAMED.get(card_id):  # the engine is already in the roles: init wrote its hook file, so check that
+    elif name == "grok":
+        fix = ("grok -p skips every project surface (hooks, skill, AGENTS.md, MCP) in an untrusted folder without asking; "
+               "your own opt-in: `export GROK_FOLDER_TRUST=0` in the shell that runs ade (lanes then load ADE's Claude-format hooks and skill), "
+               'or add "--trust" to [providers.grok] cmd (each lane then adds a row to $GROK_HOME/trusted_folders.toml); ADE itself passes neither')
+    elif name == "agy":
+        fix = ("agy lanes are unhooked until a lane loads .agents/hooks.json (written by `ade init` when a role's provider is agy); "
+               "until then they have no secret-read guard or graph notes")
+    elif NAMED.get(card_id):  # a role's provider is already that engine: init wrote its hook file, so check that
         hook_file = {"claude": install.LOCAL, "opencode": ".opencode/plugin/ade.ts", "pi": ".pi/extensions/ade.ts"}.get(name, "its hook file")
         fix = f"check {name}'s hook settings in {hook_file}, then rerun `ade init`"
     else:
-        fix = f"name {name} in a role's models in ade.toml, then rerun `ade init`"
+        fix = f"set a role's provider to {name} in ade.toml (a models entry or --model alone writes no adapter), then rerun `ade init`"
     return note + f"; ADE's hooks did not run in that lane ({name} left no start mark): {fix}"
 
 
@@ -561,6 +590,7 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
     mark = ctx.state / "lanes" / f"{card['id']}.{role}.hooked"  # the lane's start hook touches it (ade hook start)
     mark.unlink(missing_ok=True)
     env = {**_env(spec, name), "ADE_ROLE": role, "ADE_MARK": str(mark), "PWD": str(cwd), **ade_bin(), **({"ADE_SANDBOX": sandbox} if sandbox else {})}  # ADE_SANDBOX: a tool tells a sandboxed lane from an open one; ADE_ROLE: the lane's SessionStart hook hands over this role; ADE_BIN: opencode and Pi adapters run this kit
+    _host_key(spec, name, env)
     if name == "opencode":  # opencode's title call uses its own small model unless pinned; the user's own setting wins
         try:
             mine = json.loads(env.get("OPENCODE_CONFIG_CONTENT") or "{}")
@@ -644,9 +674,12 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
     if name == "pi":
         _trim_pi_log(log_path(ctx, card["id"]), start)
     _keep_stderr(ctx, card, r.stderr)  # after the read-back: telemetry and the capacity check read stdout alone
+    _untrusted(name, r.stderr)
     text, fields = telemetry.parse(r.stdout)
     if bg is not None and role == "builder":
         BACKGROUNDED[card["id"]] = bg
+    if fields.get("failed") and not r.returncode:  # agy exits 0 on ERROR or an auto-denied tool; its reply says so
+        r.returncode = 1
     _billed_to(spec, name, r.stdout)
     telemetry.note(ctx, "claude", "lane stream", fields.pop("limits", None))
     # A lane given CLAUDE_CODE_PROMPT_CACHE_TTL=1h (pass_env) writes 1-hour cache on purpose, so that is no sign.
@@ -675,7 +708,15 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
             refuse("provider.capacity", f"{name} is at capacity ({phrase!r})" + (f": {reset}" if reset else ""), f"wait, then `ade loop {card['id']}`")
     if r.returncode:
         tail = [_last_error_event(r.stdout)] if _last_error_event(r.stdout) else (r.stderr or r.stdout).strip().splitlines()[-1:] or ["no output"]
-        refuse("provider.failed", f"{name} exited {r.returncode}: {tail[0]}", f"read the lane at {cwd}, then `ade loop {card['id']}`")
+        cure = f"read the lane at {cwd}, then `ade loop {card['id']}`"
+        low = tail[0].lower()
+        if "model" in low and any(w in low for w in ("not supported", "unsupported", "unknown", "not found", "does not exist", "invalid model")):
+            cure = (f"update the {name} CLI (older versions do not know the newest model ids) or set [roles.{role}] models.{name} "
+                    f"in ade.toml to a model it lists, then `ade loop {card['id']}`")
+        if any(p in low for p in ("failed to authenticate", "oauth session expired", "not logged in", "/login", "not signed in")):
+            step = "`claude auth login`" if name == "claude" else "sign it in again"
+            cure = f"{name} is signed out: {step}, then `ade loop {card['id']}`"
+        refuse("provider.failed", f"{name} exited {r.returncode}: {_trim_error(tail[0])}", cure)  # trimmed after the cures read the full text
     if role == "builder":
         UNHOOKED[card["id"]] = None if mark.exists() else name
         written = config.merge(tomllib.loads(host.read(config.TEMPLATE)), tomllib.loads(host.read(ctx.root / "ade.toml")))
@@ -701,6 +742,34 @@ def _billed_to(spec, name, out):
                 print(f"claude lanes: Claude Code billed this call to {src}, not your login; check whether claude -p still runs "
                       "on a plan login (https://code.claude.com/docs/en/headless)", file=sys.stderr)
                 return
+
+
+KEYED = set()  # engines already warned about a host key, once per process
+
+
+def _host_key(spec, name, env):
+    # Codex and OpenCode report no key source, so a host key that survives the scrub is named before the call; pass_env or secrets is the person's choice.
+    if name == "claude" or name in KEYED:
+        return
+    for var in AUTH_ENV.get(name, ()):
+        if var in env and var not in spec.get("secrets", {}) and var not in spec.get("pass_env", []):
+            KEYED.add(name)
+            print(f"{name} lanes: {var} reaches this lane from the host, so {name} may bill that key, not your login; "
+                  f"if the key is meant, declare it in [providers.{name}] secrets, else unset {var} before ade runs", file=sys.stderr)
+            return
+
+
+UNTRUSTED = []  # one untrusted-folder warning per process
+
+
+def _untrusted(name, err):
+    # Claude Code ignores the project's allow list in a folder the person has not trusted; trusting stays their step.
+    if name != "claude" or UNTRUSTED or "workspace has not been trusted" not in (err or "").lower():
+        return
+    UNTRUSTED.append(1)
+    print("claude lane: Claude Code says this workspace has not been trusted, so the lane's .claude/settings.json allow list "
+          "was ignored and the builder may be refused Bash; trusting the folder is your step: open Claude Code there once "
+          "and accept the trust prompt", file=sys.stderr)
 
 
 def _is_update(line):

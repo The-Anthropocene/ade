@@ -52,7 +52,8 @@ def _paint(code, text):
 
 def _next(ctx):
     from ade import records
-    from ade.verbs import conduct, decide
+    from ade import decisions
+    from ade.verbs import conduct
     from ade.verbs.handover import next_command
     cards, journal = records.merged(ctx, "card"), records.read(ctx, "journal")
     open_cards = [c for c in cards.values() if c["status"] != "landed"]
@@ -61,7 +62,7 @@ def _next(ctx):
     for c in open_cards:
         if not conduct.waiting(ctx, c):
             return f"\nnext: {next_command(ctx, c, journal)} ({c['id']}: {c['title']})"
-    qs = len(decide.queue(ctx)) + len(decide.waiting(ctx))
+    qs = len(decisions.queue(ctx)) + len(decisions.waiting(ctx))
     return f"\nnext: ade decide ({qs} to decide)" if qs else ""
 
 

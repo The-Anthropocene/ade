@@ -45,7 +45,7 @@ def unit_map(ctx, root, paths, brief=False):
             got = json.loads(host.read(cache))
         else:
             argv = host.substitute(split(cmd), paths=list(paths))
-            r = subprocess.run(host.which(argv), cwd=root, capture_output=True, text=True,
+            r = subprocess.run(host.which(argv), cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                timeout=3 if brief else ctx.cfg["tests"]["timeout"])
             if r.returncode:
                 raise ValueError(f"exit {r.returncode}")

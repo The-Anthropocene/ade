@@ -3,7 +3,10 @@
 # cmd: ade budget [--refusals] [--tests]
 # reads: source files, .claude/settings.json, .ade/records.jsonl (refusal, journal, test_red and outcome rows)
 # writes: -
+from pathlib import Path
+
 from ade import budget, config, records
+from ade.gitx import git
 from ade.refuse import refuse
 
 
@@ -48,6 +51,10 @@ def fired(ctx):
 
 def run(args, cwd):
     ctx = config.load(cwd)
+    top = git(cwd, "rev-parse", "--show-toplevel", check=False)
+    if top.returncode == 0 and Path(top.stdout.strip()).resolve() != ctx.root:  # a lane or scratch worktree: say whose numbers these are
+        at = git(ctx.root, "rev-parse", "--short", "HEAD")
+        print(f"measured: {ctx.root} (main checkout at {at}), not this worktree")
     if args.tests:
         print(untouched(ctx))
         return 0

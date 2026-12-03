@@ -3,10 +3,9 @@
 # cmd: ade handover [--role R]
 # reads: ade.toml [roles], .ade/records.jsonl, graph.json, tracked files (git ls-files), roles/<role>.voice.md
 # writes: -
-from ade import budget, config, graph, host, install, records, stages
+from ade import budget, config, decisions as decide, graph, host, install, records, stages
 from ade.gitx import git
 from ade.refuse import refuse
-from ade.verbs import decide
 
 
 def add(p):
@@ -29,13 +28,15 @@ def flying_lines(ctx):
     git = ctx.cfg["git"]
     lands = f"lands one at a time on {git['main']}" + (", then pushes" if git["push"] == "land" else "")
     return ["- Questions and discussion are answered in the chat; work that changes files becomes a card first.",
-            "- Asked to start the loop: `ade session start board -- conduct` runs it detached (add `--lanes N` for "
-            "several cards at once); `ade cockpit` reports where it stands.",
+            "- Asked to start the loop, or to fly several cards: ONE tracked background task, `ade conduct --lanes N "
+            "CARD ...`, never one detached session per card; where the host stops an idle session, run a tracked "
+            "bounded `ade wait time 10m --bound 30m` beside it. `ade cockpit` reports where it stands.",
             f"- `ade conduct` flies every open card in turn; `ade conduct --lanes N` flies up to N at once, each in its "
             f"own lane, and each {lands}.",
             "- `ade card list --free` names the cards that can fly now: their reach in the graph meets no card already "
-            "flying. To fly them yourself, `ade session start lane-CARD -- conduct CARD` for each; `ade session list` "
-            "shows what is flying.",
+            "flying; give those to `ade conduct --lanes N`.",
+            "- `ade session start NAME -- conduct ...` only for a flight that must outlive your session: a person "
+            "closing the terminal, a run longer than the harness background-task limit, a scheduler, or a harness with no tracked background task; `ade session list` shows them.",
             "- Work kept outside the board (TODO lines, issues, a backlog file) becomes cards: one `ade card add TITLE "
             "--path GLOB --done TEXT` per job, its paths as narrow as the job.",
             "- A failure showing EPERM or a denied read on a secret-like file (*.key, .env*) may come from your own "

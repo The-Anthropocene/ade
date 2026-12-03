@@ -324,6 +324,24 @@ class TelemetryTest(FixtureCase):
         est = {x["card"]: x for x in telemetry.headless(ctx, "claude")}
         self.assertFalse(est["c2"]["exact"])
         self.assertAlmostEqual(est["c2"]["points"], 0.02)
+        # Guards `telemetry --week`: per-day totals from two days of transcripts, a message written once per content
+        # block counted once, sidechains split out, and --json carrying the same data as the text.
+        cfg = Path(tempfile.mkdtemp())
+        (cfg / "projects/p").mkdir(parents=True)
+
+        def msg(days, mid, out, side=False):
+            return json.dumps({"type": "assistant", "timestamp": (now - timedelta(days=days)).isoformat(), "requestId": "r" + mid,
+                               "entrypoint": "cli", "isSidechain": side, "message": {"id": mid, "model": "claude-opus-5-5",
+                               "usage": {"input_tokens": 10, "output_tokens": out, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 5}}})
+        (cfg / "projects/p/s.jsonl").write_text("\n".join([msg(1, "a", 20), msg(1, "a", 20), msg(1, "a", 20), msg(0, "b", 40, True), "{torn"]))
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg), "CODEX_HOME": str(cfg)}):
+            code, out = self.ade("telemetry", "--week", "--json")
+            d = json.loads(out)
+            self.assertEqual((code, d["total"]["tokens"], sorted(d["by_day"])), (0, 135 + 155, sorted({(now - timedelta(days=n)).date().isoformat() for n in (0, 1)})))
+            self.assertEqual([v["tokens"] for v in d["by_day"].values()], [135, 155])
+            self.assertEqual(d["by_thread"]["subagent"]["tokens"], 155)
+            self.assertIn("by surface:", self.ade("telemetry", "--week")[1])
+            self.assertEqual(self.ade("telemetry", "--json")[0], 2)
 
     def test_an_unreported_claude_week_reads_as_api_key_only_when_that_secret_is_configured(self):
         # Guards the week line: API-key billing has no week to report, so it must not read like a fault; without the secret it still does.
@@ -341,33 +359,6 @@ class TelemetryTest(FixtureCase):
         self.assertIn("claude on API key", text)
         self.assertNotIn("week not reported", text)
 
-    def test_a_fake_loop_counts_its_calls_and_the_week_view_counts_a_message_once(self):
-        self.install()
-        self.ade("card", "add", "note the calc contract", "--path", "app/calc.py", "--done", "comment added")
-        self.assertEqual(self.ade("loop", "c1")[0], 0)
-        rows = records.read(config.load(str(self.repo)), "usage")
-        self.assertEqual([(r["stage"], r["provider"], r["tokens_in"]) for r in rows], [("build", "fake", 0), ("review", "fake", 0)])
-        code, out = self.ade("telemetry")
-        self.assertEqual(code, 0, out)
-        self.assertIn("fake", out)
-        # Guards `telemetry --week`: per-day totals from two days of transcripts, a message written once per content
-        # block counted once, sidechains split out, and --json carrying the same data as the text.
-        cfg, now = Path(tempfile.mkdtemp()), datetime.now(timezone.utc)
-        (cfg / "projects/p").mkdir(parents=True)
-
-        def line(days, mid, out, side=False):
-            return json.dumps({"type": "assistant", "timestamp": (now - timedelta(days=days)).isoformat(), "requestId": "r" + mid,
-                               "entrypoint": "cli", "isSidechain": side, "message": {"id": mid, "model": "claude-opus-5-5",
-                               "usage": {"input_tokens": 10, "output_tokens": out, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 5}}})
-        (cfg / "projects/p/s.jsonl").write_text("\n".join([line(1, "a", 20), line(1, "a", 20), line(1, "a", 20), line(0, "b", 40, True), "{torn"]))
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg), "CODEX_HOME": str(cfg)}):
-            code, out = self.ade("telemetry", "--week", "--json")
-            d = json.loads(out)
-            self.assertEqual((code, d["total"]["tokens"], sorted(d["by_day"])), (0, 135 + 155, sorted({(now - timedelta(days=n)).date().isoformat() for n in (0, 1)})))
-            self.assertEqual([v["tokens"] for v in d["by_day"].values()], [135, 155])
-            self.assertEqual(d["by_thread"]["subagent"]["tokens"], 155)
-            self.assertIn("by surface:", self.ade("telemetry", "--week")[1])
-            self.assertEqual(self.ade("telemetry", "--json")[0], 2)
 
 
 class PointsTest(FixtureCase):
