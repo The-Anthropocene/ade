@@ -12,6 +12,7 @@ class Panel:
     def __init__(self, cat, off, why):
         self.cat, self.off, self.why = cat, set(off), dict(why)
         self.ids, self.at = list(cat), 0
+        self.start = (set(off), dict(why))
 
     def move(self, step):
         self.at = (self.at + step) % len(self.ids)
@@ -41,4 +42,6 @@ class Panel:
         return parts.rewrite(text, self.off, self.why)
 
     def diff(self, text):
+        if (self.off, self.why) == self.start:
+            return ""  # nothing switched: no empty [parts] table
         return "".join(difflib.unified_diff(text.splitlines(True), self.new_text(text).splitlines(True), "ade.toml", "ade.toml (new)"))

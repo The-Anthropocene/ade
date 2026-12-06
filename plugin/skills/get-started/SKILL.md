@@ -5,7 +5,7 @@ description: Use when the person asks to install, set up or try Atlas ADE (the a
 
 # Get started with Atlas ADE
 
-Atlas ADE is a small meta-harness: it runs the person's own Claude Code, Codex, OpenCode or Pi on their repo one card (a small task) at a time, and records what each card cost. Free, MIT, no account.
+Atlas ADE is a small meta-harness: it runs the person's own Claude Code, Codex, OpenCode, Pi, Grok Build or Antigravity CLI on their repo one card (a small task) at a time, and records what each card cost. Free, MIT, no account.
 
 This skill only gets ADE into a project. It needs a shell there. With no shell, give the person the commands below to run themselves, and stop.
 

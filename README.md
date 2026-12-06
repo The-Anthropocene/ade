@@ -4,7 +4,7 @@ A small agentic meta-harness, so that your usage goes on building.
 
 For anyone already building a real project with an agent who keeps hitting usage limits and losing context.
 
-Atlas ADE drives Claude Code, Codex, OpenCode or Pi through one loop per card (lane, build, review, test, land), keeps a generated graph of your code, and records what every card cost.
+Atlas ADE drives Claude Code, Codex, OpenCode, Pi, Grok Build or Antigravity through one loop per card (lane, build, review, test, land), keeps a generated graph of your code, and records what every card cost.
 
 ![You ask in Claude Code; your pilot cards it and flies it to landed with ade](https://raw.githubusercontent.com/The-Anthropocene/ade/main/demo.gif)
 
@@ -37,7 +37,7 @@ ade card show c1    # what landed, and its proof
 
 In a repository you already have, start with `ade init --dry-run` to see what it would change, then `ade init`. Add a card with `ade card add "say hello" --path hello.py --done "it prints hello"` then fly it with `ade loop <id>`, using the id that command prints.
 
-You need git and one of Claude Code, Codex, OpenCode or Pi, installed and signed in. To try it without spending anything, run `ade rehearse` in a normal terminal: inside a sandboxed agent, such as Codex's sandbox, it stops with `lane.sandboxed` by design.
+You need git and one of Claude Code, Codex, OpenCode, Pi, Grok Build or Antigravity, installed and signed in. To try it without spending anything, run `ade rehearse` in a normal terminal: inside a sandboxed agent, such as Codex's sandbox, it stops with `lane.sandboxed` by design.
 
 By default each landing pushes your trunk and an `ade-records` branch (cards and decisions) to `origin`. On a shared or protected repo, set `[git] push = "pr"` in ade.toml to get a pull request instead, or `"manual"` to push only when you run `ade push`.
 

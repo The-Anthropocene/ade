@@ -65,7 +65,7 @@ def regenerate(ctx, lp):
     skills = [lp / x for x in (install.SKILL, install.SKILL_CODEX) if (lp / x).is_file()]
     own = (lp / "ade" / "cli.py").is_file()
     if own and (lp / graph.ROUTE).is_file():
-        subprocess.run([sys.executable, str(lp / "bin" / "ade"), "graph"], cwd=lp, check=True, capture_output=True)
+        subprocess.run([sys.executable, str(lp / "bin" / "ade"), "graph"], cwd=lp, check=True, capture_output=True, text=True)
     else:
         host.write(lp / ctx.cfg["graph"]["out"], graph.render(graph.build(lp, ctx.cfg)))
     if not skills:
@@ -160,7 +160,12 @@ def run(ctx, c):
                       f"edit in {lp} (or reword the card), then `ade loop {c['id']}`")
     # The graph is derived, so the driver regenerates it rather than stopping when a builder forgot `ade graph`.
     if (lp / ctx.cfg["graph"]["out"]).is_file():
-        regenerate(ctx, lp)
+        try:
+            regenerate(ctx, lp)
+        except subprocess.CalledProcessError as e:  # the lane's own code broke the graph: say why, not a traceback
+            lines = (e.stderr or "").strip().splitlines()
+            return Result("needs-judgement", f"the lane's `ade graph` failed: {lines[-1] if lines else f'exit {e.returncode}'}",
+                          f"fix the lane, then `ade loop {c['id']}`")
     git(lp, "add", "-A")
     git(lp, "commit", "-q", "-m", f"{c['id']}: {c['title']}")
     if rw:  # providers.call marked it delivered: the next loop reads it built, and land asks again

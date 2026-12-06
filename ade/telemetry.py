@@ -75,6 +75,8 @@ def parse(stdout):
         return stdout, {}
     text, usage, fields, steps = stdout, {}, {}, []
     for obj in objs:
+        if obj.get("event") == "result" and isinstance(obj.get("result"), dict):  # agy stream-json: the last line is the json reply
+            obj = obj["result"]
         if isinstance(obj.get("result"), str):  # claude
             text = obj["result"]
         for node in (obj, obj.get("item"), obj.get("part")):  # the model the provider says it served (claude's init event)
@@ -151,6 +153,9 @@ def points(ctx, row, m=None):
     p = m["prices"]
     write = p["coldWrite"] * (w if is_cold else w * s["warmWriteFactor"])
     raw = weight * (s["A"] * (p["in"] * i + p["out"] * o) + s["B"] * (p["cacheRead"] * r + write)) / 1e6
+    h = m.get("headless")
+    if h and (row["headless"] if "headless" in row else row.get("provider") == "claude"):
+        raw *= h["factor"]  # claude -p: an ADE lane usage row, or a transcript row flagged by ade/burn.py
     return raw / 100 * PLANS["max20x"] / PLANS[ctx.cfg.get("usage", {}).get("plan", "max20x")]
 
 

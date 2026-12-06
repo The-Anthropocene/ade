@@ -2,7 +2,7 @@
 
 Sets up Atlas ADE, the meta-harness for your agentic workflows, in your project.
 
-ADE runs Claude Code, Codex, OpenCode or Pi on your repo one small task (a card) at a time: its own git worktree, a separate reviewer, tests, then merge. Shows what each card cost, so your usage goes on building. Free, MIT, no account.
+ADE runs Claude Code, Codex, OpenCode, Pi, Grok Build or Antigravity CLI on your repo one small task (a card) at a time: its own git worktree, a separate reviewer, tests, then merge. Shows what each card cost, so your usage goes on building. Free, MIT, no account.
 
 This plugin holds one skill, `get-started`. Ask Claude to set up ADE, and the skill checks for the `ade` command, installs it with your OK, runs `ade init`, and hands over to the guide that ADE writes into your project.
 

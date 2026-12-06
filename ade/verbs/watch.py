@@ -30,6 +30,15 @@ def _lines(o):
     kind = o.get("type")
     if kind == "result" and isinstance(o.get("result"), str):
         out.append(o["result"])
+    ev, su, res = o.get("event"), o.get("step_update"), o.get("result")
+    if ev == "step_update" and isinstance(su, dict):  # agy
+        if su.get("step_type") == "agent_response":
+            if isinstance(su.get("text_delta"), str) and su["text_delta"].strip("\n"):
+                out.append(su["text_delta"])
+        elif su.get("state") == "DONE":
+            out.append(f"[{su.get('step_type', 'step')}]")
+    if ev == "result" and isinstance(res, dict) and isinstance(res.get("response"), str):
+        out.append(res["response"])
     msg = o.get("message") if isinstance(o.get("message"), dict) else {}
     if kind == "assistant" or (kind == "message_end" and msg.get("role") == "assistant"):  # claude, Pi
         for c in msg.get("content") or []:
@@ -60,8 +69,10 @@ def _render(line, last):
     if not isinstance(o, dict):
         return [line]
     out = [t.rstrip("\n") for t in _lines(o) if t.strip()]
-    if o.get("type") == "result" and out and out == last[-1:]:
+    if "result" in (o.get("type"), o.get("event")) and out and out == last[-1:]:
         return []
+    if o.get("event") == "step_update" and out and not out[-1].startswith("["):
+        last[:] = out[-1:]
     if o.get("type") == "assistant" and out:
         msg = o.get("message") if isinstance(o.get("message"), dict) else {}
         texts = [c.get("text", "") for c in msg.get("content") or [] if isinstance(c, dict) and c.get("type") == "text"]

@@ -24,7 +24,7 @@ from ade.refuse import refuse
 STAGE = {"builder": "build", "reviewer": "review"}
 
 
-BIG_PROMPT = 100_000  # bytes, well under ARG_MAX
+BIG_PROMPT = 30_000 if os.name == "nt" else 100_000  # bytes: under the 32 KB Windows command line, else well under ARG_MAX
 
 
 def engine(ctx, role, name=None, card=None):
@@ -159,6 +159,15 @@ def fork_args(ctx, role, name=None, card=None):
     spec = {"new": ["--session-id", "{session}"], "fork": ["--resume", "{session}", "--fork-session"]} \
         if name == "fake" else ctx.cfg["providers"].get(name, {})
     return (spec["new"], spec["fork"]) if spec.get("new") and spec.get("fork") else None
+
+
+def _on_path(ctx, name):
+    """The other configured engines whose command is on PATH: what a stop can name as a way on (ADE never switches by itself)."""
+    return [n for n, v in ctx.cfg["providers"].items() if n != name and v.get("cmd") and shutil.which(v["cmd"][0])]
+
+
+def _switch(there, card_id):
+    return f"ADE_PROVIDER={there[0]} ade loop {card_id}"
 
 
 CAPACITY = ("overloaded_error", "529 overloaded", "selected model is at capacity",
@@ -311,15 +320,29 @@ def _lane_settings(ctx, card_id, cwd):
     return p
 
 
+def _answered(out):
+    """True when stdout holds a claude stream-json `result` event with is_error false (the model answered)."""
+    for line in (out or "").splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("type") == "result" and ev.get("is_error") is False:
+            return True
+    return False
+
+
 def _last_error_event(out):
-    """The message of the last `error` / `turn.failed` JSON event on stdout (codex's real cause), else ''."""
+    """The message of the last `error` / `turn.failed` JSON event on stdout (codex's real cause) or claude's `result` event with is_error true, else ''."""
     msg = ""
     for line in (out or "").splitlines():
         try:
             ev = json.loads(line)
         except ValueError:
             continue
-        if isinstance(ev, dict) and ev.get("type") in ("error", "turn.failed"):
+        if isinstance(ev, dict) and ev.get("type") == "result" and ev.get("is_error") and isinstance(ev.get("result"), str) and ev["result"].strip():
+            msg = ev["result"].strip().splitlines()[-1]  # claude's own cause, e.g. "Not logged in · Please run /login"
+        elif isinstance(ev, dict) and ev.get("type") in ("error", "turn.failed"):
             err = ev.get("error")
             m = ev.get("message") or (err.get("message") if isinstance(err, dict) else None)
             if isinstance(m, str) and m.strip() and not re.search(r"deny[-_ ]read.*glob|glob.*deny[-_ ]read", m, re.I):  # codex warns per call about unbounded ** deny globs
@@ -535,6 +558,9 @@ def unhooked(card_id):
     elif name == "agy":
         fix = ("agy lanes are unhooked until a lane loads .agents/hooks.json (written by `ade init` when a role's provider is agy); "
                "until then they have no secret-read guard or graph notes")
+    elif name not in ("claude", "opencode", "pi"):  # no adapter: init writes no hook file for an engine ADE does not know
+        return note + (f"; ADE writes no hooks for {name}, so its lanes run without ADE's guards and graph notes; "
+                       "review and tests still run")
     elif NAMED.get(card_id):  # a role's provider is already that engine: init wrote its hook file, so check that
         hook_file = {"claude": install.LOCAL, "opencode": ".opencode/plugin/ade.ts", "pi": ".pi/extensions/ade.ts"}.get(name, "its hook file")
         fix = f"check {name}'s hook settings in {hook_file}, then rerun `ade init`"
@@ -570,9 +596,9 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
     sandbox = "claude" if lane and '"sandbox"' in host.read(lane) else None
     argv = argv_for(ctx, role, name, prompt, cwd, card, extra, lane)
     if not shutil.which(argv[0]):
-        there = [n for n, v in ctx.cfg["providers"].items() if n != name and v.get("cmd") and shutil.which(v["cmd"][0])]
+        there = _on_path(ctx, name)
         refuse("provider.setup", f"{argv[0]} is not on PATH",
-               f"{', '.join(there)} is on PATH: ADE_PROVIDER={there[0]} ade loop {card['id']} switches this run; `ade config roles` shows the lasting setting"
+               f"{', '.join(there)} is on PATH: {_switch(there, card['id'])} switches this run; `ade config roles` shows the lasting setting"
                if there else "no engine is on PATH: `ade rehearse` runs the loop without one, or set ADE_PROVIDER=fake")
     argv, stdin = host.which(argv), None
     if spec.get("sandbox") == "os":
@@ -581,10 +607,12 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
     # npm installs claude and codex on Windows as .cmd shims, and cmd.exe ends every argument at the first newline
     # (dropping the flags after it too), so there a whole-token prompt goes on stdin, which both engines read when
     # no prompt is given. Platform: a cmd.exe-safe argv from subprocess, or native engine binaries, would delete this.
-    # A prompt over BIG_PROMPT bytes goes on stdin on every platform: argv that large fails Popen (E2BIG, Errno 7).
+    # A cmd naming neither {prompt} nor {prompt_file} gets the prompt on stdin. A prompt over BIG_PROMPT bytes goes on stdin on every platform: argv that large fails Popen (E2BIG, Errno 7).
     nt_cmd = os.name == "nt" and Path(argv[0]).suffix.lower() in (".cmd", ".bat")
     if (nt_cmd or (name in ("claude", "codex") and len(prompt.encode("utf-8")) > BIG_PROMPT)) and prompt in argv:
         argv, stdin = [a for a in argv if a != prompt], prompt
+    elif not any("{prompt}" in a or "{prompt_file}" in a for a in spec["cmd"]):
+        stdin = prompt  # a cmd that names no prompt (agy) reads it on stdin, so no length reaches a command line
     # stdout streams into the lane log as it is written, so `ade watch` (and an Orca terminal running it) can follow
     # the engine live; the call's report is then read back from the bytes this call added.
     mark = ctx.state / "lanes" / f"{card['id']}.{role}.hooked"  # the lane's start hook touches it (ade hook start)
@@ -698,6 +726,8 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
     # `is` is deliberate: telemetry.parse returns its stdout argument itself when it found no report (see its docstring).
     answer = [l for l in text.lower().splitlines() if l.strip()]
     answer = answer[-3:] if text is r.stdout else answer if len(answer) <= 3 else []
+    if _answered(r.stdout):  # the engine said it succeeded: its answer may quote a limit phrase, so only stderr is read
+        answer = []
     if name == "claude" and any(CREDIT in line for line in answer):  # the answer alone: stderr noise must not hide or fake it
         refuse("provider.credit", f"claude: {CREDIT} (the key [providers.claude] secrets names is out of credit)",
                f"top up that key, then ade loop {card['id']}")
@@ -705,7 +735,7 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
     for phrase in CAPACITY:
         if any(phrase in line for line in last):
             reset = next((l.strip() for l in answer if phrase in l and "reset" in l), "")  # the answer's own reset time, when it names one
-            refuse("provider.capacity", f"{name} is at capacity ({phrase!r})" + (f": {reset}" if reset else ""), f"wait, then `ade loop {card['id']}`")
+            refuse("provider.capacity", f"{name} is at capacity ({phrase!r})" + (f": {reset}" if reset else ""), f"wait, then `ade loop {card['id']}`" + (f"; or `{_switch(there, card['id'])}` runs it there now" if (there := _on_path(ctx, name)) else ""))
     if r.returncode:
         tail = [_last_error_event(r.stdout)] if _last_error_event(r.stdout) else (r.stderr or r.stdout).strip().splitlines()[-1:] or ["no output"]
         cure = f"read the lane at {cwd}, then `ade loop {card['id']}`"

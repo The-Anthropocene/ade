@@ -84,8 +84,9 @@ _NAME = re.compile(r"`([^`\s]+)`|\b([A-Za-z_][A-Za-z0-9_]*)\(\)|\b([a-z]+[A-Z][A
 def premise(ctx, c, root):
     """The card's code-like names that none of its existing files contain. A card is a person's sentence; this is
     the cheap check that it still describes the code (a real port's first card named a function that was not there)."""
-    files = [root / p for p in c["paths"] if not any(ch in p for ch in "*?[") and (root / p).is_file()]
-    if not files:
+    plain = [root / p for p in c["paths"] if not any(ch in p for ch in "*?[")]
+    files = [f for f in plain if f.is_file()]
+    if not files or len(files) < len(plain):  # a missing plain path may be the new file the names belong to
         return []
     text = "".join(host.read(f, errors="replace") for f in files)
     names = {next(g for g in m.groups() if g) for m in _NAME.finditer(f"{c['title']} {c['done']}")}

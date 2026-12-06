@@ -36,6 +36,10 @@ def keep_log(ctx, card_id):
     if src.is_file():
         out.mkdir(exist_ok=True)
         src.replace(out / f"{card_id}.log")
+    for old in (src.parent).glob(f"{card_id}.*"):  # prompt and start-mark files; locks stay with the loop
+        if old.name.endswith((".prompt.md", ".hooked")):
+            with contextlib.suppress(OSError):
+                old.unlink()
     for old in sorted(out.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[KEEP_LOGS:]:
         old.unlink()
 

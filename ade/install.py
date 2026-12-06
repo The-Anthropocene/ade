@@ -85,6 +85,8 @@ def launcher():
     me = Path(sys.argv[0]).resolve()
     for exe in (me, me.with_suffix(".exe")):
         if exe.stem == "ade" and exe.is_file():
+            if os.name == "nt" and exe.suffix.lower() not in (".exe", ".cmd", ".bat"):
+                return f'"{Path(sys.executable).as_posix()}" "{exe.as_posix()}"'  # cmd.exe cannot run a shebang script
             return f'"{exe.as_posix()}"'
     return f'"{Path(sys.executable).as_posix()}" -m ade'
 
@@ -94,6 +96,8 @@ def _ours(cmd):
     cmd = cmd.strip()
     q = cmd[:1] if cmd[:1] in "'\"" else ""
     first, _, rest = cmd[1:].partition(q) if q else cmd.partition(" ")  # an unbalanced quote leaves rest empty
+    if q and Path(first.replace("\\", "/")).stem.lower().startswith("py") and rest.lstrip()[:1] == q:  # "<python>" "<bin/ade>" verb
+        first, _, rest = rest.lstrip()[1:].partition(q)
     words = rest.split()
     # ADE's own verbs only: a person's ./scripts/ade.sh lint is not ours.
     return bool(words) and words[0] in ("hook", "status") and Path(first.replace("\\", "/")).name in ("ade", "ade.exe", "ade.cmd") \
@@ -368,7 +372,7 @@ def skill():
 
 
 def _agents_md(ctx, existing):
-    lines = [BEGIN, READ_SKILL, "", "# Agents", "", "Roles for Claude Code, Codex, OpenCode or Pi, alone or side by side. Start any role with "
+    lines = [BEGIN, READ_SKILL, "", "# Agents", "", "Roles run on any engine ADE drives, alone or side by side. Start any role with "
              "`ade handover --role <role>`, and run it again after your context is compacted; the records are truer "
              "than your own summary. Run anything that may print a lot (tests, builds, logs) as "
              "`ade q run -- <command>`: long output is kept whole and you get its head, tail and a handle to page.", ""]
@@ -478,7 +482,7 @@ def removal(ctx):
 
 SKILL = ".claude/skills/ade/SKILL.md"
 SKILL_CODEX = ".agents/skills/ade/SKILL.md"  # Codex reads .agents/skills; same generator, engine-neutral text
-READ_SKILL = f"Before your first `ade` command, read the ade skill ({SKILL}, or {SKILL_CODEX} on Codex)."  # shared: AGENTS.md block and handover
+READ_SKILL = f"Before your first `ade` command, read the ade skill ({SKILL}, or {SKILL_CODEX} for engines other than Claude Code)."  # shared: AGENTS.md block and handover
 BAND_SRC = Path(__file__).resolve().parent / "mods" / "flight-band"
 BAND_DST = ".claude/skills/ade-flight-band"
 BAND_FILES = (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.ts")

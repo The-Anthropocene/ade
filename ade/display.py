@@ -79,8 +79,28 @@ def _open(ctx, command):
     return None if sys.platform == "darwin" and proc.wait() else argv[0]  # 'open' returns at once; a sandbox can fail it
 
 
+def _hidden_desktop():
+    """Windows only: is this thread on a desktop not named "Default" (a hidden exebox-* desktop)? False when unreadable."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetThreadDesktop.restype = wintypes.HANDLE
+        user32.GetUserObjectInformationW.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        desk = user32.GetThreadDesktop(ctypes.windll.kernel32.GetCurrentThreadId())
+        buf, need = ctypes.create_unicode_buffer(256), wintypes.DWORD()
+        if not desk or not user32.GetUserObjectInformationW(desk, 2, buf, ctypes.sizeof(buf), ctypes.byref(need)):  # 2 = UOI_NAME
+            return False
+        return buf.value != "Default"
+    except (OSError, AttributeError, ValueError, ImportError):
+        return False
+
+
 def sandboxed(env=None):
-    """macOS only: is this process under a sandbox (CODEX_SANDBOX, ADE_SANDBOX, or libSystem sandbox_check on our pid)? False when unreadable."""
+    """Is this process where a new terminal would go unseen or be refused? macOS: under a sandbox (CODEX_SANDBOX, ADE_SANDBOX, or libSystem sandbox_check on our pid).
+    Windows: on a hidden desktop (thread desktop name is not "Default", e.g. agy's exebox-*). False when unreadable, and on Linux."""
+    if sys.platform == "win32":
+        return _hidden_desktop()
     if sys.platform != "darwin":
         return False
     env = os.environ if env is None else env
@@ -95,20 +115,21 @@ def sandboxed(env=None):
 
 def strip(ctx, env=None, launch=None):
     """At the start of a loop or conduct: show the flight strip in one cockpit terminal for a pilot that has no band.
-    [cockpit] band: "terminal" (default, every pilot), "auto" (only Codex/OpenCode), "off". Orca first, else a live .ade/cockpit.pid, else one new OS terminal. Never raises, never stops."""
+    [cockpit] band: "terminal" (default, every pilot), "auto" (only Codex/OpenCode/agy), "off". Orca first, else a live .ade/cockpit.pid, else one new OS terminal. Never raises, never stops."""
     from ade import orca
     band = ctx.cfg.get("cockpit", {}).get("band", "terminal")
     engine = agent.answerer(env).get("engine")
     if os.environ.get("ADE_PROVIDER") == "fake" if env is None else env.get("ADE_PROVIDER") == "fake":
         return  # a rehearsal (or a test) never opens a terminal
-    if band == "off" or not (band == "terminal" or engine in ("codex", "opencode")):
+    if band == "off" or not (band == "terminal" or engine in ("codex", "opencode", "agy")):
         return
     command = f"{install.ade_cmd()} cockpit --follow --mode cli"
     try:
         if on(ctx) == "herdr" or orca.reachable():
             return board(ctx)
-        if sandboxed(env):  # open -a Terminal would raise macOS's "Sandbox is not allowed to open documents" dialog
-            return print(f"cockpit: sandboxed, no terminal opened; run in another one: {command}")
+        if sandboxed(env):  # macOS: open -a Terminal would raise "Sandbox is not allowed to open documents"; Windows: a console on a hidden desktop is never seen
+            why = "on a hidden desktop" if sys.platform == "win32" else "sandboxed"
+            return print(f"cockpit: {why}, no terminal opened; run in another one: {command}")
         pidfile = ctx.root / ".ade" / "cockpit.pid"
         try:
             word = pidfile.read_text().split()

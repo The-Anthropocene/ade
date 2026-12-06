@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atlas-ade"
-version = "1.2.0"
+version = "1.3.0"
 description = "Atlas ADE, the meta-harness for your agentic workflows: one loop, a generated graph; works with Claude Code, Codex, OpenCode, Pi, Grok Build or Antigravity CLI, alone or side by side."
 readme = "README.md"
 license = "MIT"

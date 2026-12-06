@@ -91,7 +91,7 @@ set it (ade.toml is protected, so an agent cannot), then run ade init again.
 
 If a setting in ade.toml needs changing, an agent should name the key and value to the person.
 
-You also need one engine installed and signed in with your own account: Claude Code, Codex, OpenCode or Pi.
+You also need one engine installed and signed in with your own account: Claude Code, Codex, OpenCode, Pi, Grok Build or Antigravity CLI.
 ADE drives it and never installs it. The TypeScript starter needs Node 22.6 or newer. Nothing leaves your machine through ade; the engine you use
 keeps its own telemetry under its own settings.
 
@@ -129,7 +129,7 @@ def notices(stage, platform, version):
     """THIRD_PARTY_NOTICES.txt: who made what this download carries, then every license text, whole and unchanged."""
     out = [f"Third-party notices for Atlas ADE {version} ({platform})\n\n"
            "This download carries the open-source software below, unmodified. Each keeps its own license; the full\n"
-           "texts follow. Claude Code, Codex and Orca (https://github.com/stablyai/orca, MIT) are not in it: ADE\n"
+           "texts follow. Claude Code, Codex, OpenCode, Pi, Grok Build, Antigravity CLI and Orca (https://github.com/stablyai/orca, MIT) are not in it: ADE\n"
            "drives the copies you install yourself, and thanks their makers all the same.\n"]
     for name, lic, where in CREDITS["all"] + CREDITS.get(platform, []):
         out.append(f"\n* {name}\n  License: {lic}\n  {where}\n")

@@ -41,14 +41,7 @@ class DigestTest(FixtureCase):
         out = self.ade("digest", "--day", day)[1]
         self.assertIn("landed c3", out)
         self.assertNotIn("reverted c3", out)
-
-    def test_evidence_line_appears_only_when_an_outcome_carries_proofs_or_pins(self):
-        # Guards the contract: the digest counts the day's proofs and pins, and prints nothing extra without them.
-        self.install()
-        ctx = config.load(str(self.repo))
-        records.append(ctx, "card", {"id": "c1", "status": "landed"})
+        # Guards the contract: the digest counts the day's proofs and pins once an outcome carries them (none above, none printed).
         records.append(ctx, "outcome", {"card": "c1", "proofs": [{"cmd": "true", "rc": 0, "out_sha256": "0" * 64}],
                                         "pins": {"tests/test_x.py": 2}})
-        code, out = self.ade("digest")
-        self.assertEqual(code, 0, out)
-        self.assertIn("evidence: 1 proofs run across 1 cards; 2 literal pins noted in 1 files", out)
+        self.assertIn("evidence: 1 proofs run across 1 cards; 2 literal pins noted in 1 files", self.ade("digest")[1])

@@ -1,5 +1,5 @@
 {
-  "model": "a5v3-2026-10-05",
+  "model": "a5v5-2026-12-05",
   "unit": "weekly-meter points; 100 = one full weekly allowance",
   "formula": "points = weight(model) * ( A*(price.in*input + price.out*output) + B*(price.cacheRead*cacheRead + price.coldWrite*coldWrite + price.coldWrite*warmWrite*warmWriteFactor) ) / 1e6",
   "prices": {
@@ -7,7 +7,7 @@
     "out": 1.28,
     "cacheRead": 0.008,
     "coldWrite": 0.3,
-    "status": "borrowed (u/flobernd), relative prices"
+    "status": "starting rates from she-llac.com/claude-limits and our own inference since Aug 2026, relative prices"
   },
   "coldWrite": {
     "fractionOfContext": 0.5,
@@ -20,14 +20,15 @@
       "B": 1.043,
       "warmWriteFactor": 0,
       "fableWeight": 2.6,
-      "default": true
+      "note": "no longer the default after the 2026-12-04 refit; numbers unchanged"
     },
-    "equal-price": {
-      "A": 0.7285,
-      "B": 0.7276,
+    "measured": {
+      "A": 0.744,
+      "B": 0.822,
       "warmWriteFactor": 1,
-      "fableWeight": 4.5,
-      "note": "not refit in c1231; numbers unchanged"
+      "fableWeight": 3.54,
+      "default": true,
+      "note": "controlled meter tests 2026-12-05: every cache write priced"
     }
   },
   "weights": {
@@ -36,8 +37,8 @@
       "status": "identified (Opus 5 and 5.5 equal)"
     },
     "sonnet": {
-      "value": 0.6,
-      "status": "prior, weakly supported; plausible 0.5-0.8"
+      "value": 0.69,
+      "status": "measured 2026-12-05"
     },
     "haiku": {
       "value": 0.2,
@@ -45,8 +46,15 @@
     },
     "fable": {
       "value": "set.fableWeight",
-      "status": "fitted from one meter week on per-turn, per-model usage (c1231); range 2.5 to 2.7, base 1.3 to 1.6"
+      "status": "measured 2026-12-05 on a live meter, tick to tick (range 3.5 to 3.6)"
     }
+  },
+  "headless": {
+    "factor": 1.25,
+    "entrypoints": [
+      "sdk-cli"
+    ],
+    "status": "measured 2026-12-05: claude -p meters 1.25x the interactive app for the same tokens (1.25 cloud, 1.24 Mac)"
   },
   "fiveHourToWeeklyRatio": {
     "value": 3.96,

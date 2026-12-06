@@ -9,6 +9,7 @@ import os
 # prefix (Codex runs commands through a login shell, so profile variables leak in) and never a bare AGENT.
 # This catches the careless case, not a determined agent: it can unset a variable (docs/gaps.md).
 MARKERS = (("codex", ("CODEX_THREAD_ID", "CODEX_SESSION_ID")), ("opencode", ("OPENCODE",)),
+           ("agy", ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID")),
            ("claude-code", ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID")))
 
 

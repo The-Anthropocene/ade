@@ -158,15 +158,17 @@ class InstallTest(FixtureCase):
         exe = self.tmp / "tools dir" / "bin" / "ade"
         exe.parent.mkdir(parents=True)
         exe.write_text("#!/bin/sh\n")
+        # On Windows the extensionless bin/ade is run through the interpreter.
+        want = f'"{Path(sys.executable).as_posix()}" "{exe.as_posix()}"' if os.name == "nt" else f'"{exe.as_posix()}"'
         with mock.patch("shutil.which", return_value=None), mock.patch.object(sys, "argv", [str(exe)]):
-            self.assertEqual(install.ade_cmd(), f'"{exe.as_posix()}"')
+            self.assertEqual(install.ade_cmd(), want)
             self.install()
         self.assertEqual(self.git("status", "--porcelain"), "")  # the machine path never dirties the repo
         lp = self.repo / ".claude/settings.local.json"
         local = json.loads(lp.read_text())
         commands = [h["command"] for v in local["hooks"].values() for e in v for h in e["hooks"]]
-        self.assertEqual(sorted(commands), sorted(f'"{exe.as_posix()}" {verb}' for _, _, verb in install.HOOKS))
-        self.assertTrue(local["statusLine"]["command"].startswith(f'"{exe.as_posix()}" '))
+        self.assertEqual(sorted(commands), sorted(f"{want} {verb}" for _, _, verb in install.HOOKS))
+        self.assertTrue(local["statusLine"]["command"].startswith(f"{want} "))
         # A lane is a worktree of tracked files; it gets this machine's hooks copied in at pick.
         self.ade("card", "add", "note", "--path", "app/calc.py", "--done", "noted")
         ctx = config.load(str(self.repo))
@@ -178,7 +180,7 @@ class InstallTest(FixtureCase):
         other.parent.mkdir(parents=True)
         other.write_text("#!/usr/bin/env python3\nfrom ade.cli import main\n")
         with mock.patch("shutil.which", return_value=str(other)), mock.patch.object(sys, "argv", [str(exe)]):
-            self.assertEqual(install.ade_cmd(), f'"{exe.as_posix()}"')
+            self.assertEqual(install.ade_cmd(), want)
         # Once PATH's ade is this kit, init writes the short form over the path, never beside it.
         mine = Path(install.__file__).resolve().parent.parent / "bin" / "ade"
         with mock.patch("shutil.which", return_value=str(mine)):

@@ -199,14 +199,14 @@ cmd = ["grok", "-p", "{prompt}", "--output-format", "json", "-m", "{model}", "--
 timeout = 1800
 stall = 0  # grok's json reply prints only at the end, so a log-growth bound would cut a healthy call
 
-#: How ADE starts Antigravity CLI (agy) for a role, reading its single JSON reply for the answer and usage.
+#: How ADE starts Antigravity CLI (agy) for a role, reading the final result line of its JSON stream for the answer and usage.
 [providers.agy]
-# Antigravity CLI 1.5.23. Auth: Google sign-in (no key), or GEMINI_API_KEY, which agy reads only with modelProvider gemini in ~/.gemini/antigravity-cli/settings.json (ADE never writes ~/.gemini).
+# Antigravity CLI 1.5.24. No -p and no {prompt}: ADE pipes the prompt on stdin, which agy reads as plain text (a 35-67 KB review prompt on the command line failed on Windows with WinError 206; "read this file" hits agy's 46 KB read_file cap and -p "@file" is 5x slower). Auth: Google sign-in (no key), or GEMINI_API_KEY, which agy reads only with modelProvider gemini in ~/.gemini/antigravity-cli/settings.json (ADE never writes ~/.gemini).
 # Print mode: the default mode runs commands but auto-denies file writes, --mode accept-edits auto-denies commands, --mode auto is not on every account; a denied tool still exits 0 with status SUCCESS, an empty response and "auto-denied" on stderr (ADE counts an empty response as a failed call).
 # --settings adds an allow rule for this call only (never saved), so a lane can run commands and write files; ADE never passes --dangerously-skip-permissions. The model is an `agy models` slug (gemini-4-neon-low|medium|high|xhigh); --effort low..max comes from [roles.<role>] effort.
-cmd = ["agy", "-p", "{prompt}", "--output-format", "json", "--model", "{model}", "--settings", '{"permissions":{"allow":["command(*)","write_file(*)"]}}']
+cmd = ["agy", "--output-format", "stream-json", "--model", "{model}", "--settings", '{"permissions":{"allow":["command(*)","write_file(*)"]}}']
 timeout = 1800
-stall = 0  # agy's json reply prints only at the end, so a log-growth bound would cut a healthy call
+stall = 900  # agy's stream-json prints lines live (init at 2.5 s), so a log-growth bound works; 900 s as for opencode and Pi
 
 #: How a lane's diff is reviewed, and by which engine.
 [review]
@@ -268,7 +268,7 @@ bash_chars = 0
 #: Which view shows the lanes while the board runs: the terminal alone or a mirror in another app.
 [cockpit]
 # mode: "cli" board only; "orca" also each lane in Orca (`ade watch <card>`, stops as status comments); "herdr" the same in herdr (stops as agent state); "auto" orca if running, else herdr.
-# band: the strip in one terminal as a loop starts: "terminal" every pilot, Claude Code too; "auto" only Codex/OpenCode; "off".
+# band: the strip in one terminal as a loop starts: "terminal" every pilot, Claude Code too; "auto" only Codex/OpenCode/agy; "off".
 mode = "cli"
 band = "terminal"
 

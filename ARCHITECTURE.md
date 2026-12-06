@@ -26,7 +26,7 @@ Think of a small aircraft.
 - **The user owns the aircraft and files the flight plan.** They say where to go (cards), set the rules of the air (rulings and `ade.toml`), and answer the radio when a question is theirs alone.
 - **The pilot flies the board.** Pilot is a seat, not a person. The user can sit in it, but usually an agent session does, with the user talking to it.
 - **The loop is the autopilot.** It flies the routine legs (lane, build, review, test, land) without waking anyone, and hands control back the moment something needs judgement, with the next command already on the screen.
-- **The harnesses are the engines.** Claude Code, Codex, OpenCode and Pi, alone or side by side, each bolted on through the same mount (a provider adapter). ADE drives the vendor's own unmodified command-line tool. It packs no harness and no model runtime of its own.
+- **The harnesses are the engines.** Claude Code, Codex, OpenCode, Pi, Grok Build and Antigravity CLI, alone or side by side, each bolted on through the same mount (a provider adapter). ADE drives the vendor's own unmodified command-line tool. It packs no harness and no model runtime of its own.
 - **Records are the flight recorder.** Append-only, written only by the instruments (verbs), never by hand and never by a model typing a marker.
 - **The graph is the chart.** Generated from the ground itself (code, imports, headers, docs), never hand-drawn, so it cannot drift from the terrain.
 - **The handover is the pre-flight briefing.** Any crew member, at a cold start or after their context was compacted, gets the same short briefing from one query.
@@ -41,7 +41,7 @@ flowchart TB
   door["the door: verbs, cockpit, displays"]
   around["around the loop: conductor, watcher, sessions, output store"]
   loop["the loop: a driver and five stages"]
-  providers["providers: Claude Code, Codex, OpenCode, Pi, and a fake"]
+  providers["providers: Claude Code, Codex, OpenCode, Pi, Grok Build, Antigravity CLI, and a fake"]
   told["what an agent is told: graph, briefing, handover, rulings, guards"]
   core["core: config, records, refusals, git, the platform layer"]
   pilot --> door --> around --> loop
@@ -254,7 +254,7 @@ Three things about how it is built:
 
 ### 3.4 Roles and seats
 
-Three roles: `pilot` flies the board, `builder` builds one card in its lane, `reviewer` reviews one lane diff. Each is defined once in `[roles.*]` (what it is, its tools, a model and an effort level per harness) and rendered for each harness in that harness's own format: agent files and settings for Claude Code, a generated block in `AGENTS.md` plus a hooks file for Codex, a plugin for OpenCode, an extension for Pi, and a generated skill that tells any agent how to run and configure ADE.
+Three roles: `pilot` flies the board, `builder` builds one card in its lane, `reviewer` reviews one lane diff. Each is defined once in `[roles.*]` (what it is, its tools, a model and an effort level per harness) and rendered for each harness in that harness's own format: agent files and settings for Claude Code, a generated block in `AGENTS.md` plus a hooks file for Codex, a plugin for OpenCode, an extension for Pi, a hooks file for Antigravity CLI, and a generated skill that tells any agent how to run and configure ADE.
 
 A seat is a role on a harness with a model and an effort level. `ade config --roles` prints them. A card can fly with a different seat for one run (`--model ROLE=ENGINE:MODEL`, `--effort ROLE=LEVEL`), and a profile swaps a role's voice, model and effort for a card that names it or whose paths match it.
 
@@ -358,7 +358,7 @@ The search hook reads the output, and of the command only each program's name, t
 
 The guard refuses classes, not commands. Blocking happens only for the named error classes. Everything else adds context and never refuses, because a rule that fires on correct work is a defect (rule 7).
 
-**Each harness gets the same six in its own format**: local settings for Claude Code, a hooks file and per-lane flags for Codex, a generated plugin for OpenCode, a generated extension for Pi. Where a harness asks its user to trust hooks before it runs them, that decision stays the user's. ADE never accepts a trust prompt for the person and never passes a flag that bypasses one. What each harness gets today is in the porting guide's table, and `ade config --probe --guards` proves the secret guard on the user's own machine, for one tiny call per harness.
+**Each harness gets the same six in its own format**: local settings for Claude Code, a hooks file and per-lane flags for Codex, a generated plugin for OpenCode, a generated extension for Pi, a hooks file for Antigravity CLI. Where a harness asks its user to trust hooks before it runs them, that decision stays the user's. ADE never accepts a trust prompt for the person and never passes a flag that bypasses one. What each harness gets today is in the porting guide's table, and `ade config --probe --guards` proves the secret guard on the user's own machine, for one tiny call per harness.
 
 ### 5.1 Permission modes
 
@@ -372,7 +372,7 @@ ADE is not infallible and does not try to be. A model set on misbehaving will fi
 
 A provider is an adapter behind one call: run this role with this prompt in this folder, and return its text and its usage report.
 
-- **Four harnesses and a fake.** Claude Code, Codex, OpenCode and Pi are each started from an argv template in `ade.toml`, so a changed command-line flag is a config edit, not a release. The fake is built in, deterministic and free, and every test and rehearsal uses it.
+- **Six harnesses and a fake.** Claude Code, Codex, OpenCode, Pi, Grok Build and Antigravity CLI are each started from an argv template in `ade.toml`, so a changed command-line flag is a config edit, not a release. The fake is built in, deterministic and free, and every test and rehearsal uses it.
 - **The meta-harness rule.** ADE packs no harness and no model runtime, and never invites a first-time install of one. It runs the vendor's own tool under the user's own login, never reads or stores that login, and can run on an API key instead: a provider's `secrets` loads a key file into that one call's environment only.
 - **A clean environment.** Each call drops what a host agent session would leak into its child, so a lane started from inside a session behaves like one started from a plain terminal, and its effort and cost are what its role says. Keys and tokens never reach a lane, apart from the harness's own.
 - **Honest instruments.** A provider that cannot report something reads "unknown" or "not reported", never 0. An instrument that reads green over nothing is worse than none.

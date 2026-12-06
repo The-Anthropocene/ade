@@ -48,6 +48,7 @@ def rows(ctx, since, info=None, until=None, bare=False):
     cfg = Path(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"))
     lanes, nrepos = ([], 0) if bare else telemetry.lane_calls(ctx)
     seen, out = {}, []
+    hl = telemetry._model(ctx).get("headless", {}).get("entrypoints", [])
     if info is not None:
         info["lane_repos"] = nrepos
     for line in _lines(cfg, "projects/**/*.jsonl", since):
@@ -64,6 +65,7 @@ def rows(ctx, since, info=None, until=None, bare=False):
         lane = any(end - timedelta(seconds=w + 5) <= at <= end + timedelta(seconds=5) for end, w in lanes if end)
         seen[key] = {"at": at, "day": at.astimezone(timezone.utc).date().isoformat(), "model": str(m.get("model", "?")),
                      "surface": "ADE lanes" if lane else SURFACE.get(r.get("entrypoint"), r.get("entrypoint") or "other"),
+                     "headless": lane or r.get("entrypoint") in hl,
                      "thread": "subagent" if r.get("isSidechain") else "main", "priced": True,
                      **{k: _n(u, k) for k in telemetry.KINDS}}
         out.append(seen[key])

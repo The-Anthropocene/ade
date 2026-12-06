@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import ade
+from ade import parts as _parts
 
 KIT = Path(ade.__file__).resolve().parent.parent
 
@@ -33,6 +34,22 @@ def _swap(old, new):
             text = text.replace(head, head + "\n" + new, 1) if head in text else text.rstrip() + f"\n\n{head}\n{new}\n"
         p.write_text(text, encoding="utf-8")
     return edit
+
+
+OWN_ENGINE = ('import os, sys\nrole = os.environ.get("ADE_ROLE")\n'
+              'if role == "reviewer":\n    print("APPROVE"); print("own engine: no findings")\n'
+              'elif role == "builder":\n    open("calc.py", "a").write("# own engine\\n"); print("own engine edited calc.py"); print("DONE")\n'
+              'else:\n    print("own engine: looked")\n')
+
+
+def _own_engine(repo):
+    """An engine that exists only in ade.toml: a provider table running a committed script, set on both roles."""
+    (repo / "engine.py").write_text(OWN_ENGINE, encoding="utf-8")
+    roles = "".join(f'\n[roles.{r}]\nprovider = "own"\nmodels = {{ own = "script" }}\n' for r in ("builder", "reviewer"))
+    toml = (repo / "ade.toml").read_text(encoding="utf-8")
+    # init writes a role table when the machine has no claude (the first engine found); a second one would not parse
+    toml = re.sub(r"^\[roles\.(?:builder|reviewer)\]\n(?:(?!\[).*\n)*", "", toml, flags=re.M)
+    (repo / "ade.toml").write_text(toml + f'\n[providers.own]\ncmd = [{json.dumps(sys.executable)}, "engine.py", "{{prompt}}"]\n' + roles, encoding="utf-8")
 
 
 def _seed_template(old, new):
@@ -212,6 +229,17 @@ SCENARIOS = {
                               ["card", "add", "note add", "--path", "calc.py", "--done", "noted"], ["loop", "c1"],
                               ["card", "add", "note more", "--path", "calc.py", "--done", "noted"], ["loop", "c2"]],
                     "expect": _one_parent},
+    # Bring your own engine: a provider table and a script that answers in plain text; ADE_PROVIDER is cleared for
+    # the loop alone, so the roles' own provider decides.
+    "own-engine": {"steps": [["init"], _own_engine, "commit", ["card", "add", "note add", "--path", "calc.py", "--done", "noted"],
+                             {"argv": ["loop", "c1"], "env": lambda repo: {"ADE_PROVIDER": ""}, "says": "built with own"}]},
+    # Every part off, one set step per part, built from the catalogue so a new part joins by itself.
+    "parts-off": {"steps": [["init"], *[["parts", "set", f"{p}=off", "--why", "rehearsal"] for p in sorted(_parts.catalogue())], "commit",
+                            ["init"], ["card", "add", "note add", "--path", "calc.py", "--done", "noted"], ["loop", "c1"]]},
+    # The numbered setup list (no terminal): switch review off by its number, review the diff, save; the card still lands.
+    "setup-panel": {"steps": [["init"], {"argv": ["setup"], "says": "wrote ade.toml",
+                                         "stdin": lambda r: f"{list(_parts.catalogue()).index('review') + 1}\n\ny\n"},
+                              "commit", ["card", "add", "note add", "--path", "calc.py", "--done", "noted"], ["loop", "c1"]]},
     "graph-off": {"steps": [["init"], ["parts", "set", "graph=off"], "commit",
                             ["card", "add", "note add", "--path", "calc.py", "--done", "noted"], ["loop", "c1"]]},
     "cockpit-orca-absent": {"steps": [["init"], _swap('mode = "cli"', 'mode = "orca"'), "commit",
