@@ -53,7 +53,7 @@ CREDITS = {
          "libiconv, gettext, nghttp2, libssh2, Git Credential Manager and others", "Git: GPL-2.0; the rest each its own; "
          "texts below", "https://gitforwindows.org\n"
          "  Source: an archive of Git for Windows tag v2.56.0.windows.1 is published beside every Atlas ADE release on\n"
-         "  GitHub (github.com/The-Anthropocene/ade/releases). For three years from this release we also send it to anyone who asks at\n"
+         "  GitHub (github.com/The-Anthropocene/atlas-ade/releases). For three years from this release we also send it to anyone who asks at\n"
          "  support@atlas-ade.dev. Upstream: https://github.com/git-for-windows/git/tree/v2.56.0.windows.1\n"
          "  and https://github.com/msys2/MINGW-packages"),
     ],

@@ -29,7 +29,7 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://atlas-ade.dev/"
-Repository = "https://github.com/The-Anthropocene/ade"
+Repository = "https://github.com/The-Anthropocene/atlas-ade"
 Documentation = "https://atlas-ade.dev/docs/"
 
 [project.scripts]

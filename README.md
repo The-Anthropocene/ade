@@ -21,20 +21,20 @@ People discover coding agents, become dramatically more productive, start runnin
 
 Needs git, Python 3.11 (or uv) and one of those engines signed in.
 
-![You ask in Claude Code; your pilot cards it and flies it to landed with ade](https://raw.githubusercontent.com/The-Anthropocene/ade/main/demo.gif)
+![You ask in Claude Code; your pilot cards it and flies it to landed with ade](https://raw.githubusercontent.com/The-Anthropocene/atlas-ade/main/demo.gif)
 
 <table>
 <tr>
 <td width="40%"><b>Watch every card fly.</b> A band above the Claude Code prompt ticks each card through lane, build, review, test and land.</td>
-<td><img src="https://raw.githubusercontent.com/The-Anthropocene/ade/main/assets/flight-band.gif" alt="flight-band"></td>
+<td><img src="https://raw.githubusercontent.com/The-Anthropocene/atlas-ade/main/assets/flight-band.gif" alt="flight-band"></td>
 </tr>
 <tr>
 <td width="40%"><b>A cockpit beside your agent.</b> <code>ade cockpit</code> opens next to Claude Code and shows your open cards and the decisions waiting on you.</td>
-<td><img src="https://raw.githubusercontent.com/The-Anthropocene/ade/main/assets/cockpit.gif" alt="cockpit"></td>
+<td><img src="https://raw.githubusercontent.com/The-Anthropocene/atlas-ade/main/assets/cockpit.gif" alt="cockpit"></td>
 </tr>
 <tr>
 <td width="40%"><b>Works where you already work.</b> Run your pilot inside Orca or herdr, and ADE's status line comes with it.</td>
-<td><img src="https://raw.githubusercontent.com/The-Anthropocene/ade/main/assets/orca.gif" alt="orca"></td>
+<td><img src="https://raw.githubusercontent.com/The-Anthropocene/atlas-ade/main/assets/orca.gif" alt="orca"></td>
 </tr>
 </table>
 
@@ -81,9 +81,9 @@ The full story of the cut: [I tore down my 400k line agent setup and rebuilt it]
 - Any issues? [Open an issue on GitHub][issues], or email support@atlas-ade.dev.
 - Work with me: I can set ADE up in your repo, port your existing agent workflow onto it, or work contract days on agent tooling. Email support@atlas-ade.dev.
 - Docs: https://atlas-ade.dev/docs/ (install, quickstart, the verbs)
-- How the loop works: [ARCHITECTURE.md](https://github.com/The-Anthropocene/ade/blob/main/ARCHITECTURE.md)
-- Contributing: [CONTRIBUTING.md](https://github.com/The-Anthropocene/ade/blob/main/CONTRIBUTING.md)
+- How the loop works: [ARCHITECTURE.md](https://github.com/The-Anthropocene/atlas-ade/blob/main/ARCHITECTURE.md)
+- Contributing: [CONTRIBUTING.md](https://github.com/The-Anthropocene/atlas-ade/blob/main/CONTRIBUTING.md)
 - Licence: MIT, see [LICENSE][licence]. The Atlas ADE name and logo are not part of the licence.
 
-[issues]: https://github.com/The-Anthropocene/ade/issues
-[licence]: https://github.com/The-Anthropocene/ade/blob/main/LICENSE
+[issues]: https://github.com/The-Anthropocene/atlas-ade/issues
+[licence]: https://github.com/The-Anthropocene/atlas-ade/blob/main/LICENSE

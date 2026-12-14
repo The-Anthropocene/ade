@@ -9,7 +9,7 @@ This plugin holds one skill, `get-started`. Ask Claude to set up ADE, and the sk
 ## Install
 
 ```text
-/plugin install atlas-ade --marketplace The-Anthropocene/ade
+/plugin install atlas-ade --marketplace The-Anthropocene/atlas-ade
 ```
 
 From a shell, the same line starts with `claude plugin install`.
@@ -33,6 +33,6 @@ The plugin has no hooks, no server and no scripts, and it sends nothing anywhere
 ## Help
 
 Install page: https://atlas-ade.dev/docs/install/
-Source and issues: https://github.com/The-Anthropocene/ade
+Source and issues: https://github.com/The-Anthropocene/atlas-ade
 Email: support@atlas-ade.dev
 Licence: MIT
