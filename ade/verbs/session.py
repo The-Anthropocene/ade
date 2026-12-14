@@ -108,7 +108,11 @@ def _stop(s):
     if sys.platform == "win32":
         subprocess.run(["taskkill", "/PID", str(s["pid"]), "/T", "/F"], capture_output=True)
     else:
-        os.killpg(s["pid"], signal.SIGTERM)  # its own process group: the verb and any engine it started
+        try:
+            os.killpg(s["pid"], signal.SIGTERM)  # its own process group: the verb and any engine it started
+        except (ProcessLookupError, PermissionError):  # it exited between the check and the kill
+            print(f"session {s['name']} had already ended")
+            return
     print(f"session {s['name']} stopped")
 
 

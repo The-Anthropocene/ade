@@ -1,5 +1,5 @@
-# Atlas ADE configuration. `ade init` writes this once; edit it, then rerun `ade init` to
-# regenerate .claude/settings.json, .claude/agents/ and AGENTS.md from it.
+# These are the kit's defaults. Your ade.toml holds only the keys you set; every other key takes the value here.
+# `ade config` lists sections; `ade config WORD` shows matching keys with the value in force. Add a key to your ade.toml to change it.
 
 #: How ADE uses git: trunk, pushing and pull requests.
 [git]
@@ -13,6 +13,9 @@ remote = "origin"
 # "manual": only `ade push` pushes.
 push = "land"
 push_tags = ["checkpoint/*"]
+# Put in front of the first line of every commit ade writes, for a repo whose commit-msg hook demands a format
+# (for example "chore(ade): " for conventional commits). Empty: messages are as ade words them.
+commit_prefix = ""
 # The one deletion: with push = "pr", after a landing fetches trunk, every remote ade/* branch whose tip trunk already
 # contains is deleted (--force-with-lease on the tip checked, so a moved branch is kept; squash-merged or open ones stay).
 prune_merged = true
@@ -23,7 +26,7 @@ mirror = []
 
 #: How a project's tests are run, found for a change and retried when they fail.
 [tests]
-# {tests} becomes the test files the graph selects, in one run; an empty selection runs the bare command.
+# {tests} becomes the test files the graph selects, in one run; an empty selection runs nothing; the whole suite passes every graph test file to {tests}.
 # {test} instead runs the command once per selected file, for tests that are scripts (`npx tsx {test}`).
 # {paths} (the files the lane changed against main, a list like {tests}), {base} (the main sha it is compared with) and {tip}
 # (the lane's HEAD sha) work in command, always and critical, so a project's own runner can select for itself; exit code is the verdict.
@@ -47,12 +50,14 @@ timing = "timed? ?out|deadline exceeded|ETIMEDOUT|ECONNRESET|temporarily unavail
 [lanes]
 # Gitignored folders a lane needs but a worktree does not check out, such as dependencies (["node_modules"],
 # [".venv"]). Each lane links them from the main checkout (a junction on Windows) instead of installing again.
+# A gitignored file works too (e.g. [".env"]): each lane gets its own copy of it, so an edit in a lane never reaches the main checkout.
 share = []
 
 #: Which paths get the full test suite and which paths land without review.
 [rigour]
 # Paths whose output can cause harm: a change touching one runs the whole suite, in the lane and again on the merged
-# main at land. Everything else is orchestration-grade and runs the tests the graph says reach it.
+# main at land when main moved under the lane. Everything else is orchestration-grade and runs the tests the graph says
+# reach it.
 # For a stronger builder or reviewer on these paths, add a profile with the same globs ([profiles] select, further down).
 proof_grade = []
 # Prose paths that land without review.
@@ -67,9 +72,10 @@ exclude = []
 history = []
 # Globs of shared helpers (a string or a list) that the builder prompt and the briefing's reuse line point agents at.
 blessed = []
-tests = ["tests/*", "test_*.py", "*/test_*.py", "*.test.*", "*.spec.*", "*/__tests__/*",
+tests = ["tests/*", "test_*.py", "*_test.py", "*/test_*.py", "tests.py", "*/tests.py", "*.test.*", "*.spec.*", "*/__tests__/*",
          "*_test.go", "*Test.java", "*Tests.java", "*Test.kt", "*Tests.kt", "*Tests.cs", "*Test.cs", "*.Tests/*",
-         "*_test.c*", "test_*.c*", "*/test_*.c*"]
+         "*_test.c*", "test_*.c*", "*/test_*.c*",
+         "test/*", "*/tests/*", "*/test/*", "*_test.rb", "test_*.rb", "*/test_*.rb", "*_spec.rb"]
 # Scripts whose `ade <verb>` lines are bound to those verbs in the graph and checked at land, so a renamed verb or a
 # new required argument cannot leave a script behind.
 scripts = ["*.sh", "*.ps1", "*.cmd", "tools/*", "scripts/*", ".github/workflows/*"]
@@ -82,21 +88,27 @@ untested_ok = []
 
 #: Which secret files and which shell commands the guards refuse to read or write.
 [guards]
-# The bash guard (hook 2) refuses only these classes, in every permission mode. Secret files are never
+# The bash guard (`ade hook bash`) refuses only these classes, in every permission mode. Secret files are never
 # printed by a reader; pass them by path. Writers are refused on [protected] paths.
-# Prefer name globs such as *.pem: a glob with a folder in it (secrets/*) is read differently by the hook guard, the macOS profile and the Linux bwrap list.
+# Prefer name globs such as *.pem: a glob with a folder in it (secrets/*) is read differently by the hook guard and by Claude's sandbox.
 secrets = [".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "*.p12"]
 # A secret_ok glob, like secrets, matches the basename, the repo- or home-relative path, the absolute path and any trailing run of its components, so a short glob (e.g. '.env.example') allows that name in every folder; write a longer path to narrow it.
-secret_ok = [".env.example", ".env.sample", ".env.template"]
+# "*.pub" frees public keys (id_rsa.pub) for the bash guard only; the Read tool and the sandboxes still deny it.
+secret_ok = [".env.example", ".env.sample", ".env.template", "*.pub"]
 readers = ["cat", "less", "more", "head", "tail", "bat", "grep", "rg", "egrep", "awk", "sed", "cut", "sort",
            "xxd", "od", "hexdump", "strings", "base64", "nl", "type", "Get-Content", "gc", "jq", "yq"]
+# This list adds to a built-in set the bash guard always judges (redirects such as > and >>, cp, tee, Set-Content and more), so removing a name that set already holds, like cp, changes nothing.
 writers = ["tee", "cp", "mv", "rm", "truncate", "ln", "install", "dd"]
+# Before a lane's first builder call ADE stops once when the engine's hooks are not present and trusted (show | once | always). "allow" skips that stop for every lane: only the person sets it.
+unhooked = "ask"
 
 #: The paths an agent may not edit, and what it is told to do about them instead.
 [protected]
 # Edits by an agent are refused here; change them by hand, then rerun `ade init`.
-paths = ["ade.toml", ".claude/settings.json", ".claude/settings.local.json", ".claude/agents/*", "AGENTS.md", ".git/*", ".ade/*"]
-cures = { "ade.toml" = "ade.toml is protected: you may run `ade parts set` (and `ade setup`); name any other key to the person, who changes it and reruns `ade init`. Find a setting with `ade config WORD`." }  # glob = text: what a refusal on a matching path tells the agent to do instead, e.g. { "engine/v1/*" = "v1 is frozen; build it in v2/" }
+# Paths you list in ade.toml are added to these, never replacing them: write only your own, e.g. ["migrations/*"].
+paths = ["ade.toml", ".claude/settings.json", ".claude/settings.local.json", ".claude/agents/*", "AGENTS.md", ".git/*", ".ade/*",
+         ".codex/hooks.json", ".agents/hooks.json", ".opencode/plugin/ade.ts", ".pi/extensions/ade.ts"]
+cures = { "ade.toml" = "ade.toml is protected: you may run `ade parts set` (and `ade setup`); name any other key to the person, who changes it and reruns `ade init`. Find a setting with `ade config WORD`.", "AGENTS.md" = "AGENTS.md is protected: ADE owns only its marked ade block. Ask the person to edit outside that block, or record the rule with `ade decide --path GLOB TEXT`.", ".claude/settings.json" = "Claude settings are protected: set permissions under [permissions] in ade.toml (the person edits it), then rerun `ade init`.", ".claude/settings.local.json" = "Claude settings are protected: set permissions under [permissions] in ade.toml (the person edits it), then rerun `ade init`." }  # glob = text: what a refusal on a matching path tells the agent to do instead, e.g. { "engine/v1/*" = "v1 is frozen; build it in v2/" }
 
 #: Which changes wait for a person's answer before they land.
 [land]
@@ -113,11 +125,11 @@ rulings = 24  # live rulings the rule book holds; `ade decide` refuses one more 
 standing = 6  # of those, the standing ones (no paths: every role reads them first)
 handover_tokens = 20000
 brief_tokens = 250
-# Files a search result gets graph notes for (hook 5); the rest are counted in one line, so the cap shows.
+# Files a search result gets graph notes for (`ade hook grep`); the rest are counted in one line, so the cap shows.
 grep_files = 3
 # Off by default: no file counts. To turn the budget on, list globs of the files to count, e.g. core = ["src/*"], and set core_lines.
 core = []
-core_exclude = ["tests/*", "test_*.py", "*/test_*.py"]
+core_exclude = ["tests/*", "*/tests/*", "*/test/*", "test_*.py", "*_test.py", "*/test_*.py", "tests.py", "*/tests.py"]
 
 # Per-component line budgets: name = { globs, lines }. Every core file must match exactly one row;
 # `ade budget` reports the rest as "unassigned" or "overlapping", each with a budget of 0. Empty = total only.
@@ -128,7 +140,7 @@ core_exclude = ["tests/*", "test_*.py", "*/test_*.py"]
 # deterministic and spends no usage; set ADE_PROVIDER=fake for tests and rehearsals.
 #: How ADE starts Claude Code for a role, and what that call may inherit from the host.
 [providers.claude]
-# secrets = { NAME = "key file" } loads a key file into this call's environment only, e.g. secrets = { ANTHROPIC_API_KEY = "~/.creds/anthropic.txt" }; a key name in pass_env refuses at load, and scrub_env drops it from every lane.
+# secrets = { NAME = "key file" } loads a key file into this call's environment only (a value "env:HOST_VAR" loads the host variable HOST_VAR instead, e.g. ANTHROPIC_API_KEY = "env:ADE_CLAUDE_KEY"), e.g. secrets = { ANTHROPIC_API_KEY = "~/.creds/anthropic.txt" }; a key name in pass_env refuses at load, and scrub_env drops it from every lane.
 # {mode} is [permissions] lane_mode: lanes are separate checkouts (git worktrees), not a sandbox, and hooks guard edits and shell in every mode.
 # stream-json (with -p it needs --verbose) streams events; its final result line carries the call's usage report and refused tools; ade keeps them locally.
 # Your own ~/.claude skills, agents, commands and plugins still load in every Claude lane (a 25-skill pack added about 3,500 prompt tokens to each call in the 11 Nov rehearsal);
@@ -137,7 +149,7 @@ cmd = ["claude", "-p", "{prompt}", "--model", "{model}", "--permission-mode", "{
 timeout = 1800
 stall = 600  # seconds without a new byte in the lane log (0 = off); Codex lanes once sat silent 30 minutes when a retry finished in 36 s
 # lane_settings: every call passes --settings <.ade/lanes/<card>.settings.json> with the [permissions] allow and deny keys (held in an
-# untrusted checkout too) and, on macOS and on Linux with bwrap, a read sandbox denying [guards] secrets; elsewhere hook 2 alone guards them.
+# untrusted checkout too) and, on macOS and on Linux with bwrap, a read sandbox denying [guards] secrets; elsewhere `ade hook bash` alone guards them.
 lane_settings = true
 # Fork arguments for [review] fork: `new` starts a session ({session} is ADE's id), `fork` branches one; codex and opencode name none, so always call cold.
 new = ["--session-id", "{session}"]
@@ -158,7 +170,7 @@ pass_env = []  # host variables a lane keeps though scrub_env drops them, e.g. [
 # {mode} is filled from modes by [permissions] lane_mode, so a Codex lane's rights do not hang on your own Codex config.
 # {deny_reads} becomes a permission profile on :workspace that denies reads of [guards] secrets, turns the network on and lets the lane
 # write the worktree's git dirs (codex exec -s would override a profile, so no --sandbox). Every mode takes it: :danger-full-access cannot be extended.
-# The flag names were checked against codex-cli 0.167 (31/10/2026).
+# The flag names and -c keys were checked against codex-cli 0.175 (09/12/2026): it deprecates -c and rejects unknown keys, but accepts every key below.
 # memories.use_memories=false: a lane is a fresh, project-scoped seat, so codex's own memory store (~/.codex/memories)
 # stays out of it; a project that wants memories removes the two arguments.
 # Your other ~/.codex config and plugins still apply; to isolate them, run ade with CODEX_HOME pointing at a separate directory.
@@ -174,13 +186,11 @@ modes = { default = ["{deny_reads}"] }
 #: How ADE starts opencode for a role, so any model it can reach can do the work.
 [providers.opencode]
 # Any model opencode can reach, named provider/model (openrouter/..., ollama/...), beyond Claude and Codex. --format json prints each
-# step's tokens and cost; --auto approves its own tool prompts (lanes are worktrees, not a sandbox; no Claude Code hooks). secrets loads a key
+# step's tokens and cost; --auto approves its own tool prompts (lanes are worktrees, not a sandbox). The guards, briefings and handover run through the plugin `ade init` writes (.opencode/plugin/ade.ts); the plugin routes read, grep and shell calls through ADE's read and bash guards. secrets loads a key
 # file into this call's environment only, e.g. secrets = { OPENROUTER_API_KEY = "~/.creds/openrouter.txt" }; else opencode's own login or an exported variable.
 cmd = ["opencode", "run", "--format", "json", "--auto", "-m", "{model}", "{prompt}"]
 timeout = 1800
 stall = 900  # real macOS runs showed 'opencode run --format json' streams events as it goes (the lane log grew in steps), so a log-growth stall bound works; 900 s sits above the longest healthy quiet spell (about 12 minutes) and below the timeout
-# sandbox = "os" runs each call under the OS read guard of [guards] secrets (sandbox-exec on macOS, bwrap on PATH on Linux; else unwrapped, `ade init` says so); a real macOS opencode lane was denied a secret by cat, node and its read tool.
-sandbox = "os"
 
 #: How ADE starts Pi for a role, reading its JSON event stream for the answer and usage.
 [providers.pi]
@@ -188,13 +198,13 @@ sandbox = "os"
 cmd = ["pi", "-p", "--mode", "json", "--no-session", "-e", ".pi/extensions/ade.ts", "--model", "{model}", "@{prompt_file}", "Work the card above."]
 timeout = 1800
 stall = 900  # Pi --mode json streams events as it goes, so a log-growth stall bound works; 900 s matches opencode's
-sandbox = "os"
 
 #: How ADE starts Grok Build for a role, reading its single JSON reply for the answer and usage.
 [providers.grok]
 # Grok Build CLI 1.0.92; its config home is GROK_HOME. With no key set (XAI_API_KEY), the plan sign-in (`grok login`) is used.
 # Untrusted folder: grok -p skips hooks, skill, AGENTS.md and MCP; your opt-in is `export GROK_FOLDER_TRUST=0` in ade's shell, or "--trust" in cmd (adds a row to $GROK_HOME/trusted_folders.toml per lane).
 # Claude compat is on by default, so lanes inherit ~/.claude skills, hooks, plugins and MCP unless [compat.claude] in $GROK_HOME/config.toml turns them off. The model id is a `grok models` name such as grok-4.7 (grok-4.7-build is only the served name telemetry records).
+# A lane_mode of acceptEdits or default reaches grok as auto: grok cancels headless edits under those modes.
 cmd = ["grok", "-p", "{prompt}", "--output-format", "json", "-m", "{model}", "--permission-mode", "{mode}"]
 timeout = 1800
 stall = 0  # grok's json reply prints only at the end, so a log-growth bound would cut a healthy call
@@ -268,7 +278,7 @@ bash_chars = 0
 #: Which view shows the lanes while the board runs: the terminal alone or a mirror in another app.
 [cockpit]
 # mode: "cli" board only; "orca" also each lane in Orca (`ade watch <card>`, stops as status comments); "herdr" the same in herdr (stops as agent state); "auto" orca if running, else herdr.
-# band: the strip in one terminal as a loop starts: "terminal" every pilot, Claude Code too; "auto" only Codex/OpenCode/agy; "off".
+# band: the strip in one terminal as a loop starts: "terminal" every pilot, Claude Code too; "auto" only Codex/OpenCode/agy; "off". The strip is for agent pilots: a person running ade loop in a terminal never gets it.
 mode = "cli"
 band = "terminal"
 
@@ -312,7 +322,7 @@ what = "Builds one card in its lane: the smallest change that meets the card's d
 models = { claude = "sonnet", codex = "gpt-6.2-sol", opencode = "openrouter/deepseek/deepseek-v4.1-flash", pi = "ollama/qwen3-coder", grok = "grok-4.7", agy = "gemini-4-neon-medium" }
 # effort = { claude = "high", codex = "high", opencode = "high" }  # optional reasoning effort per engine; claude: low|medium|high|xhigh|max, codex: low|medium|high|xhigh, opencode: the model's variant names; unset: codex takes [providers.codex] default_effort, claude and opencode fall to the engine's own user config
 tools = "Read, Edit, Write, Grep, Glob, Bash"
-# system_prompt = "roles/builder.system.md"  # any role; optional repo-relative file added to Claude Code's system prompt (codex and opencode: put at the top of the prompt); a missing file refuses
+# system_prompt = "roles/builder.system.md"  # any role; optional repo-relative file that leads the prompt on every engine but Claude Code (Claude Code appends it); a missing file refuses
 # subagents = true  # any role; claude lanes cannot spawn subagents by default; true opts this seat back in
 
 #: The reviewer role: who reviews one lane's diff, which engine and model it uses and what it may touch.
@@ -325,6 +335,9 @@ args = { opencode = ["--agent", "plan"], agy = ["--mode", "plan"] }  # any role:
 # effort = { claude = "high", codex = "high", opencode = "high" }  # optional reasoning effort per engine; claude: low|medium|high|xhigh|max, codex: low|medium|high|xhigh, opencode: the model's variant names; unset: codex takes [providers.codex] default_effort, claude and opencode fall to the engine's own user config
 tools = "Read, Grep, Glob"
 # Profiles (none ship): voice, models, effort, args merged over the role for a card that uses one; `ade card add --profile NAME` picks it, else the first [profiles] select glob matching a card path. e.g.:
+# provider replaces the engine for that role on the card, and conduct leaves such a card on a machine without that engine on PATH.
+# [roles.reviewer.profiles.second-opinion]
+# provider = "codex"
 # [roles.builder.profiles.docs]
 # voice = "roles/docs.voice.md"
 # models = { claude = "haiku" }
@@ -348,7 +361,7 @@ off = []
 # settings; set "acceptEdits", "bypassPermissions" or any mode Claude Code takes to pin it for the project.
 mode = ""
 # The mode lanes run in: "bypassPermissions" (default), "auto" (root needs it: Claude Code refuses bypassPermissions
-# as root, so `ade init` writes auto there) or "acceptEdits" (edits only; Bash limited to [permissions.allow]).
+# as root, so `ade init` writes auto there) or "acceptEdits" (edits only; Bash limited to [permissions.allow]). Claude Code 2.1.340+ asks before every mv in acceptEdits, so add "Bash(mv *)" to [permissions.allow] if builders rename files.
 lane_mode = "bypassPermissions"
 
 #: The commands agents may run without asking, each with its reason.

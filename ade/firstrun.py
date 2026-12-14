@@ -11,6 +11,7 @@ import tomllib
 from pathlib import Path
 
 from ade import host, parts
+from ade.lib import agent
 from ade.refuse import refuse
 
 TEMPLATE = Path(__file__).with_name("template.toml")  # config.py cannot be imported here: it imports telemetry, which imports this
@@ -52,28 +53,43 @@ def with_defaults(toml, kept=()):
     toml = toml if got is None else parts.rewrite(toml, *got)
     if is_root():
         print('lane_mode = "auto": running as root, Claude Code refuses bypassPermissions; auto lets lanes run any routine command and refuses risky ones')
+        if 'lane_mode = "bypassPermissions"' not in toml:
+            raise ValueError('the template has no lane_mode = "bypassPermissions" line, so lane_mode would stay unchanged')
         toml = toml.replace('lane_mode = "bypassPermissions"', 'lane_mode = "auto"', 1)
     return chosen(engine_roles(toml), kept)
 
 
 def engine_roles(toml):
-    """Prints each engine as found or not on PATH; with no claude, the three roles take the first found of codex, opencode, pi, grok. Never prompts."""
+    """Prints each engine as found or not on PATH; with no claude, the three roles take the first found of codex, opencode, pi, grok, agy. Never prompts."""
     have = [n for n in ENGINES if shutil.which(n)]
     print("engines on PATH: " + ", ".join(f"{n} {'found' if n in have else 'not found'}" for n in ENGINES))
+    inside = agent.answerer().get("engine")
+    inside = "claude" if inside == "claude-code" else inside
+    if inside and inside != "claude" and inside in have:
+        print(f"init is running inside {inside} (its marker is set), so pilot, builder and reviewer use {inside}")
+        return set_provider(toml, inside)
     if "claude" in have:
         return toml
     if not have:
         print("no engine found, so the roles stay claude: put your engine's command on PATH in this shell, then set "
               "`[roles.<role>] provider` in ade.toml to it (pilot, builder, reviewer)")
         return toml
-    print(f"claude not found: pilot, builder and reviewer use {have[0]}; `[roles.<role>] provider` in ade.toml changes it")
+    model = tomllib.loads(toml)["roles"]["builder"]["models"].get(have[0], "its default")
+    print(f"claude not found: pilot, builder and reviewer use {have[0]}, model {model}; `[roles.<role>] provider` and "
+          "`[roles.<role>] models` in ade.toml change them")
+    return set_provider(toml, have[0])
+
+
+def set_provider(toml, engine):
     for role in ("pilot", "builder", "reviewer"):
-        toml = toml.replace(f'[roles.{role}]\nprovider = "claude"', f'[roles.{role}]\nprovider = "{have[0]}"', 1)
+        if f'[roles.{role}]\nprovider = "claude"' not in toml:
+            raise ValueError(f"the template has no [roles.{role}] provider line, so provider for {role} would stay claude")
+        toml = toml.replace(f'[roles.{role}]\nprovider = "claude"', f'[roles.{role}]\nprovider = "{engine}"', 1)
     return toml
 
 
 HEADER = ("# ade.toml holds only what `ade init` chose for this project. Every other key takes the kit's default;\n"
-          "# `ade config` shows every key and what it does. Add a key here to change it.\n")
+          "# `ade config` lists sections; `ade config WORD` shows matching keys with value and purpose. Add a key here to change it.\n")
 
 
 def chosen(toml, kept=()):

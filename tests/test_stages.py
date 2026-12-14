@@ -131,6 +131,11 @@ class StagesTest(FixtureCase):
             providers.call(ctx, "builder", "go", self.repo, {"id": "c1"})
         self.assertIn("provider.capacity", repr(cm.exception.args) + str(vars(cm.exception)))
         self.assertIn("resets 3pm", repr(cm.exception.args) + str(vars(cm.exception)))
+        # A failed engine's Authorization header never reaches the refusal text (records are pushed).
+        ctx.cfg["providers"]["claude"]["cmd"] = [sys.executable, "-c", "import sys; print('Authorization: Bearer sk-abc'); sys.exit(1)"]
+        with mock.patch.dict("os.environ", env, clear=True), self.assertRaises(Refusal) as cm:
+            providers.call(ctx, "builder", "go", self.repo, {"id": "c1"})
+        self.assertNotIn("sk-abc", repr(cm.exception.args) + str(vars(cm.exception)))
         # Method overloading in a closing line is an answer, not a capacity stop.
         ctx.cfg["providers"]["claude"]["cmd"] = [sys.executable, "-c", "print('APPROVE: the overloaded constructor is fine')"]
         with mock.patch.dict("os.environ", env, clear=True):
@@ -259,6 +264,29 @@ class StagesTest(FixtureCase):
         self.assertEqual(r.exception.code, "tests.protected")
         ran.assert_not_called()
 
+    @unittest.skipIf(os.name == "nt", "the grandchild pid probe uses POSIX signals")
+    def test_a_timed_out_test_command_ends_its_grandchildren(self):
+        # Guards the contract: a [tests] command that hits the timeout returns 124 and leaves no process of its tree behind.
+        import tempfile
+        import time
+        ctx = mock.Mock(cfg={"tests": {"timeout": 1}})
+        with tempfile.TemporaryDirectory() as d:
+            pidfile = Path(d) / "pid"
+            code_ = ("import subprocess,sys,time;p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
+                     f"open({str(pidfile)!r},'w').write(str(p.pid));time.sleep(60)")
+            code, _ = test._run(ctx, [sys.executable, "-c", code_], d)
+            pid = int(pidfile.read_text())
+            for _ in range(50):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                os.kill(pid, 9)
+                self.fail("the grandchild survived the timeout")
+        self.assertEqual(code, 124)
+
     def test_land_stops_on_protected_changes_unless_they_are_exactly_what_init_renders(self):
         # Guards the contract: land's own check (the only one an engine with no edit hook meets) stops a lane's change
         # to a [protected] path unless the file is what `ade init` renders; a widened allow list is not waved through.
@@ -315,6 +343,15 @@ class StagesTest(FixtureCase):
             code, out = self.ade("loop", cid)
         self.assertNotEqual(code, 0, out)
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), before)
+        # Also guards: a commit that arrives on trunk while a proof runs is neither reset away nor reported as a plain proof failure.
+        arrive = ("{python} -c \"import subprocess; subprocess.run(['git', '-C', %r, '-c', 'user.name=a', '-c', 'user.email=a@a', "
+                  "'commit', '-q', '--allow-empty', '-m', 'arrival'], check=True); raise SystemExit(2)\"" % str(self.repo))
+        code, out = self.ade("card", "add", "v", "--path", "app/calc.py", "--done", "d", "--proof", arrive)
+        with self.reviewer_patches("return a + b", "return a + b  # reviewed"):
+            code, out = self.ade("loop", out.split()[0])
+        self.assertIn("main moved", out)
+        self.assertEqual(self.git("log", "-1", "--format=%s").strip(), "arrival")
+        self.git("reset", "-q", "--hard", before)
         code, out = self.ade("card", "add", "u", "--path", "app/calc.py", "--done", "d", "--proof", ok)
         cid = out.split()[0]
         with self.reviewer_patches("return a + b", "return a + b  # reviewed"):

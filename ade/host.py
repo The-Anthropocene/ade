@@ -4,6 +4,7 @@
 # reads: -
 # writes: -
 import os
+import re
 import shutil
 import signal
 import stat
@@ -63,9 +64,48 @@ def lock(path, note=None):
             unlock()
 
 
+def _which_path(name):
+    """Windows: search PATH only, never the current folder (shutil.which tries it first); the result is absolute."""
+    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e]
+    has_ext = Path(name).suffix.lower() in [e.lower() for e in exts]
+    names = [name] if has_ext else [name + e for e in exts]
+    if os.path.dirname(name):
+        dirs = [""]
+    else:
+        dirs = [d.strip('"') for d in os.environ.get("PATH", "").split(os.pathsep) if d.strip('"')]
+    for d in dirs:
+        for n in names:
+            cand = Path(d, n)
+            if cand.is_file():
+                return os.path.abspath(cand)
+    return None
+
+
 def which(argv):
     # Windows finds `npx` only as npx.cmd; resolving through PATHEXT lets one command line work everywhere.
-    found = shutil.which(argv[0]) if os.name == "nt" and argv else None
+    found = None
+    if os.name == "nt" and argv:
+        found = shutil.which(argv[0])
+        if found:
+            # A hit from the current folder wins only when that folder is on PATH anyway; otherwise search PATH alone.
+            here = os.path.normcase(os.path.abspath(os.getcwd()))
+            folder = os.path.normcase(os.path.dirname(os.path.abspath(found)))
+            on_path = any(os.path.normcase(os.path.abspath(d.strip('"'))) == here
+                          for d in os.environ.get("PATH", "").split(os.pathsep) if d.strip('"'))
+            if folder == here and not on_path:
+                found = _which_path(argv[0])
+    if found and Path(found).suffix.lower() == ".cmd":
+        # An npm shim run through cmd.exe turns a `|` inside a quoted argument into a pipe; run node on its script instead.
+        try:
+            body = Path(found).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            body = ""
+        m = re.search(r'[^"\r\n]*node_modules[\\/][^"\r\n]*?\.js', body) if re.search(r"\bnode(\.exe)?\b", body) else None
+        if m:
+            base = Path(found).parent
+            script = m.group(0).replace("%dp0%", str(base)).replace("%~dp0", str(base)).replace("/", os.sep)
+            node = base / "node.exe"
+            return [str(node) if node.is_file() else shutil.which("node") or "node", script, *argv[1:]]
     return [found, *argv[1:]] if found else argv
 
 

@@ -39,7 +39,8 @@ def _adopt(ctx):
     local = git(ctx.root, "rev-parse", "-q", "--verify", f"refs/heads/{BRANCH}", check=False).stdout.strip()
     if local:
         return local
-    remote = git(ctx.root, "rev-parse", "-q", "--verify", f"refs/remotes/origin/{BRANCH}", check=False).stdout.strip()
+    name = ctx.cfg.get("git", {}).get("remote", "origin")
+    remote = git(ctx.root, "rev-parse", "-q", "--verify", f"refs/remotes/{name}/{BRANCH}", check=False).stdout.strip()
     if remote:
         git(ctx.root, "update-ref", f"refs/heads/{BRANCH}", remote, "0" * 40)
     return remote
@@ -241,12 +242,16 @@ def _archive(ctx):
     return ctx.state / "records-archive.jsonl"
 
 
+# Never stop on a git credential prompt (https remote without a helper); push.QUIET reuses it.
+QUIET = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+
+
 def fetch(ctx):
     # Pull the remote's records first (a card another machine pushed minutes ago; a shallow or single-branch copy has
     # no such ref). No remote, or no network, just skips.
     name = ctx.cfg.get("git", {}).get("remote", "origin")
     try:
-        git(ctx.root, "fetch", "-q", name, f"+refs/heads/{BRANCH}:refs/remotes/{name}/{BRANCH}", check=False, timeout=20)
+        git(ctx.root, "fetch", "-q", name, f"+refs/heads/{BRANCH}:refs/remotes/{name}/{BRANCH}", check=False, timeout=20, env=QUIET)
     except (OSError, subprocess.SubprocessError):
         pass
 

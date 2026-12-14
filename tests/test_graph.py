@@ -23,7 +23,7 @@ class TypeScriptGraphTest(FixtureCase):
         self.assertEqual(app["imports"], ["scripts/helper.cjs", "scripts/joined.cjs", "scripts/rooted.cjs", "src/late.ts", "src/lib/index.ts", "src/util.ts"])
         self.assertEqual(g["callers"]["data/cfg.json"], ["src/app.tsx"])  # a literal json require is a data edge
         self.assertEqual(g["files"]["src/lib/index.ts"]["imports"], ["src/lib/math.ts"])
-        self.assertEqual(g["tests"]["src/lib/math.ts"], ["src/app.test.ts"])  # through the alias and the index
+        self.assertEqual(graph.tests_of(g, "src/lib/math.ts"), ["src/app.test.ts"])  # through the alias and the index
         self.assertEqual(g["files"]["src/lib/math.ts"]["header"]["id"], "src.lib.math")
         self.assertEqual(g["docs"], {"src/lib/math.ts": ["docs/notes.md"], "src/util.ts": ["docs/notes.md"]})
 
@@ -38,6 +38,16 @@ class FolderDiscoveryTest(unittest.TestCase):
         self.assertIn("app/verbs/new.py", py.imports("app/cli.py", cli, mods))
         self.assertIn("app/lang/py.py", py.imports("app/lang/__init__.py", "from pkgutil import iter_modules\n"
                                                    "iter_modules(__path__)\n", mods))
+
+
+class AncestorRootTest(unittest.TestCase):
+    # Guards the fallback: a miss at the repo root retries under the importing file's ancestor folders, nearest
+    # first, so a subfolder import root or a script's sibling import still makes an edge; the root still wins.
+    def test_import_roots_below_the_repo_root_resolve(self):
+        mods = {"backend.app.models": "backend/app/models.py", "site.burn": "site/burn.py", "burn": "burn.py"}
+        self.assertEqual(py.imports("backend/app/views.py", "from app import models\n", mods), {"backend/app/models.py"})
+        self.assertEqual(py.imports("site/build.py", "import burn\n", {"site.burn": "site/burn.py"}), {"site/burn.py"})
+        self.assertEqual(py.imports("site/build.py", "import burn\n", mods), {"burn.py"})
 
 
 class DataEdgeTest(FixtureCase):
@@ -70,10 +80,11 @@ class CoMoveTest(FixtureCase):
     def test_a_generators_header_makes_the_read_files_brief_name_the_written_file(self):
         # Guards the co-move edge: a code file whose header reads X and writes Y tells X's brief that Y is generated from it.
         (self.repo / "brief.md").write_text("x\n")
+        (self.repo / "out.txt").write_text("x\n")  # a writes entry counts only when it exists or is a glob
         calc = self.repo / "app" / "calc.py"
         calc.write_text(calc.read_text().replace("# reads: -", "# reads: brief.md", 1).replace("# writes: -", "# writes: out.txt", 1))
         g = graph.build(self.repo, config.load_at(self.repo).cfg)
-        self.assertIn(("out.txt", "app/calc.py"), graph.comoves(g, "brief.md"))
+        self.assertIn(("out.txt", "app/calc.py"), graph.comoves(g, "brief.md", self.repo))
         self.assertEqual(graph.writers(g, "out.txt"), ["app/calc.py"])  # guards the writers side of the same edge
         generator = calc.read_text()
         # Guards the in-place edge: a tool that reads and writes the same file is named; one that only generates it is not.
@@ -124,6 +135,17 @@ class TestCommandsTest(FixtureCase):
         self.assertEqual(test_stage.commands(cfg, g, None)[1:], [["npx", "tsx", "tests/test_calc.py"]])
         self.assertEqual(test_stage.commands(self.cfg(command="run {tests}"), g, None), [["run", "tests/test_calc.py"]])
 
+    def test_windows_splits_a_long_file_list(self):
+        # Guards the property: on Windows no run's joined argv passes the limit, and every file runs exactly once.
+        g = graph.build(self.repo, config.load_at(self.repo).cfg)
+        files = [f"tests/integration/suite_{i:04d}/test_behaviour_{i:04d}.py" for i in range(1000)]
+        for command, limit in (("run {tests}", 30000), ("run.cmd {tests}", 8000)):
+            with mock.patch.object(test_stage, "_windows", return_value=True):
+                runs = test_stage.commands(self.cfg(command=command, always=[]), g, files)
+            self.assertGreater(len(runs), 1)
+            self.assertTrue(all(len(" ".join(r)) <= limit for r in runs))
+            self.assertEqual([f for r in runs for f in r[1:]], files)
+
     def test_select_tests_takes_a_helpers_importers_and_the_whole_suite_for_proof_grade(self):
         # Guards c446: a file under the [graph] tests globs that tests import is a helper, so touching it selects the
         # tests that import it (running it alone finds no tests, exit 5); a real test file still selects itself.
@@ -163,11 +185,11 @@ class ReadsProseTest(FixtureCase):
         self.git("add", "-A")
         cfg = config.load_at(self.repo).cfg
         g = graph.build(self.repo, cfg)
-        self.assertIn("tests/test_docs.py", g["tests"]["docs/a.md"])
-        self.assertNotIn("other.md", g["tests"])
+        self.assertIn("tests/test_docs.py", graph.tests_of(g, "docs/a.md"))
+        self.assertEqual(graph.tests_of(g, "other.md"), [])
         self.assertIn("tests/test_docs.py", graph.select_tests(g, ["docs/a.md"], cfg))
-        self.assertIn("tests/test_cli.py", g["tests"]["bin/tool"])
-        self.assertIn("tests/test_cli.py", g["tests"]["fix/data.txt"])
+        self.assertIn("tests/test_cli.py", graph.tests_of(g, "bin/tool"))
+        self.assertIn("tests/test_cli.py", graph.tests_of(g, "fix/data.txt"))
 
     # Guards c169: prose under a [graph] history glob makes no doc edge, so no brief tells an
     # agent to update it; the same prose outside the glob does.

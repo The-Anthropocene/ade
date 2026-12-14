@@ -1,8 +1,10 @@
 # id: ade.verbs.graph
 # what: regenerate the graph file from headers and imports, or with FILE print that file's briefing from a fresh graph; --check fails if the committed one is stale or the route has drifted
-# cmd: ade graph [FILE] [--check] [--route]
+# cmd: ade graph [FILE] [--check] [--route] [--tracked [--keep GLOB]]
 # reads: source files
 # writes: graph.json
+from pathlib import Path
+
 from ade import config, graph, host, route
 from ade.refuse import refuse
 from ade.verbs import hook
@@ -11,6 +13,8 @@ from ade.verbs import hook
 def add(p):
     p.add_argument("file", nargs="?", help="print this file's briefing (repo-relative path); writes nothing")
     p.add_argument("--route", action="store_true", help="print the conductor's route as a Mermaid flowchart; writes nothing")
+    p.add_argument("--tracked", action="store_true", help="list tracked files only, so a lane's stray untracked files stay out of the graph")
+    p.add_argument("--keep", action="append", default=[], metavar="GLOB", help="with --tracked, also list untracked files matching GLOB (the card's own new files)")
     p.add_argument("--check", action="store_true", help="fail if the graph file does not match the code")
 
 
@@ -36,8 +40,13 @@ def run(args, cwd):
     here = config.toplevel(cwd) or ctx.root
     if here != ctx.root and (here / "ade.toml").is_file():  # a lane's own [graph] table; every other table stays the main checkout's
         ctx.cfg["graph"] = config.load_at(here).cfg["graph"]
-    g = graph.build(here, ctx.cfg)
+    g = graph.build(here, ctx.cfg, untracked=not getattr(args, "tracked", False),
+                    also=graph.own_new(here, getattr(args, "keep", ())))
     if args.file:
+        try:  # typed from any folder, with ./ or absolute: make it the repo-relative posix path the graph keys on
+            args.file = (Path(cwd) / args.file).resolve().relative_to(here.resolve()).as_posix()
+        except ValueError:
+            pass  # outside the repo: the lookup below reports it
         if args.file not in g["files"] and not (here / args.file).is_file():
             base = args.file.rsplit("/", 1)[-1]
             near = sorted(n for n in g["files"] if n.rsplit("/", 1)[-1] == base)

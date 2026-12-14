@@ -190,14 +190,14 @@ Rule 11 in practice: a would-be refusal becomes a key. Someone who needs differe
 
 ### 3.2 Records: `.ade/records.jsonl`
 
-One append-only JSONL file, locked per write, one writer per record type. A later row with the same id updates an earlier one, so a status change is one appended row and nothing is ever rewritten.
+One append-only JSONL file, locked per write, one writer per record type. A later row with the same id updates an earlier one, so a status change is one appended row. Rows are only moved, never edited: `ade init` moves cache rows older than 30 days to `.ade/records-archive.jsonl` (its "archived N" line), and durable rows are never dropped.
 
 Records come in two kinds:
 
 - **Durable rows** are the facts we would be sorry to lose: cards, decisions (rulings, questions and their answers), outcomes of landings, review verdicts, refusals fired, residual and recurring test failures, and the one flag that says a provider is over its share of the week. They are also written to a git orphan branch, `ade-records`, with plumbing only: no checkout, so the working tree, the index and the current branch never move. The branch is pushed like any other, so a fresh clone or a second machine gets the board and the rule book back.
 - **Cache rows** are everything else: the journal of stage outcomes, review and test results keyed by lane tree, holds, sessions, usage. Losing them costs a rerun and nothing more. Usage rows are in this kind on purpose: no usage number leaves the machine.
 
-Ids are minted per type as a prefix and a number (`c12` for a card, `d7` for a decision). Two machines that both minted `c5` between pushes are settled at the next push: the first to push keeps the id, the other's row is renumbered, and its lane, branch and log move with it.
+Ids are minted per type as a prefix and a number (`c12` for a card, `d7` for a decision). Two machines that both minted `c5` between pushes are settled at the next push: the first to push keeps the id, the other's row is renumbered, and its lane, branch and log move with it. So a row that was never pushed can change its id at a reconcile.
 
 Nothing else stores state. No hand-edited state files, no model-typed markers, no run logs in the tree.
 
@@ -214,7 +214,7 @@ flowchart LR
     d["docs that name a path"]
     s["scripts and route rows that run ade"]
   end
-  g[("graph.json<br/>files · callers · tests · docs · binds")]
+  g[("graph.json<br/>files · callers · seeds · docs · binds")]
   h --> g
   i --> g
   t --> g
@@ -242,13 +242,13 @@ It holds five kinds of edge:
 |---|---|---|
 | `files` | each source file: its header, its imports, its language, whether it is a test | everything below |
 | `callers` | importers of a file; for a data or config file, the code whose header reads or writes it | the briefing, and the reach of a card |
-| `tests` | the tests that reach a file through imports, transitively | test selection |
+| `seeds` | the test files a source file reaches without an import: a header's `reads` or `writes`, Python path literals, Rust `#[cfg(test)]`. A file's tests are not stored: `graph.tests_of` works them out from callers and seeds when asked | test selection |
 | `docs` | markdown that names a path | "update these in the same change" |
 | `binds` | scripts and route rows that run an `ade` verb | the land check in 12.6 |
 
 Three things about how it is built:
 
-- **Languages are files.** Each reader is one file in `ade/lang/` (Python, TypeScript and JavaScript, Go, Rust, Java and Kotlin, C#, C and C++, shell), discovered by glob. Adding a language is adding a file.
+- **Languages are files.** Each reader is one file in `ade/lang/` (the languages are whatever `ade/lang/` holds), discovered by glob. Adding a language is adding a file.
 - **A project's code never needs ADE headers to work.** The header is optional and makes briefings richer. The one thing only a header gives is an edge to a data file no import reaches: a JSON or TOML file is tied to the code whose `reads` or `writes` names it. Without that edge two lanes could meet only through the data file, both pass, and land the pair red. With it, the pick keeps them apart and the data file selects its readers' tests.
 - **Staleness lives where prose describes code**, so the `docs` edge exists. The briefing names those docs on first edit and the agent updates them in the same change. History docs (changelogs, decision logs) are listed in `[graph] history` and make no such edge, so nobody is told to rewrite the past.
 
@@ -277,7 +277,7 @@ The rule book is kept small by the same means as the code. It has a counted limi
 
 - Machine-read answers fail closed. A retry, land or accept question takes only its listed forms, and anything else is refused with every valid form printed.
 - The desk is `ade decide --desk`: a walk through the open questions, one answer each. The cockpit opens it with one key and writes no record itself.
-- Every answer is stamped `person`, `agent` or `unknown`, read from the harness's own environment markers. The stamp is a label, not a lock: it catches the careless case, not a determined agent. ADE does not police models. The rule it gives every agent is one sentence: never answer a question as the person.
+- Every answer is stamped `person`, `agent` or `unknown`, read from the harness's own environment markers. The stamp is a label, not a lock: it catches the careless case, not a determined agent. Only a land answer is checked against it: land counts one only when stamped `person` (an `agent` stamp counts only under `[conduct] answerer = "agent"`, never for a lane's own-generator protected files); retry and accept answers stay label-only. ADE does not police models. The rule it gives every agent is one sentence: never answer a question as the person.
 
 ## 4. The loop
 
@@ -288,7 +288,7 @@ The rule book is kept small by the same means as the code. It has a counted limi
 | Outcome | Meaning | The driver |
 |---|---|---|
 | `advance` | this stage is satisfied, or already proven for this tree | goes to the next stage |
-| `wait` | something outside the loop must change (the main checkout is off trunk, or holds edits the card would touch) | stops, prints the next command, wakes nobody |
+| `wait` | something outside the loop must change (the main checkout is off trunk, or holds edits the card would touch, or the card has an open question) | stops, prints the next command, wakes nobody |
 | `needs-judgement` | a model or a person must decide | stops and prints the next command |
 | `done` | landed | stops |
 
@@ -348,7 +348,7 @@ A hook does one thing. A new job gets its own hook and takes a slot, which is wh
 | before an edit | `ade hook brief` | refuse protected paths with the cure; otherwise brief the first edit of a file in a session: what it is, its callers, its tests, the rulings on it, the docs that describe it |
 | before a shell command | `ade hook bash` | refuse the named classes only: reading secrets, destructive deletes, history rewrite, writes to protected config |
 | before a read or search | `ade hook read` | refuse reads of secret files through the harness's own read tools |
-| after a search | `ade hook grep` | add graph notes for the top result files; never blocks, rewrites or shortens the result |
+| after a search or a shell call | `ade hook grep` | add graph notes for the files it found or changed (a changed file gets the edit brief once, asked of git, never of the command); never blocks, rewrites or shortens the result |
 | at the end of a turn | `ade hook turn-end` | record what the turn waits on as a hold |
 | at session start, resume and compaction | `ade hook start` | inject the role's handover, so a cold start and a post-compaction re-entry are the same thing |
 
@@ -358,7 +358,7 @@ The search hook reads the output, and of the command only each program's name, t
 
 The guard refuses classes, not commands. Blocking happens only for the named error classes. Everything else adds context and never refuses, because a rule that fires on correct work is a defect (rule 7).
 
-**Each harness gets the same six in its own format**: local settings for Claude Code, a hooks file and per-lane flags for Codex, a generated plugin for OpenCode, a generated extension for Pi, a hooks file for Antigravity CLI. Where a harness asks its user to trust hooks before it runs them, that decision stays the user's. ADE never accepts a trust prompt for the person and never passes a flag that bypasses one. What each harness gets today is in the porting guide's table, and `ade config --probe --guards` proves the secret guard on the user's own machine, for one tiny call per harness.
+**Claude Code and Codex get all six, each in its own format; the other harnesses get the hooks they can fire** (OpenCode and Pi have no read hook, Antigravity fires no after-tool hook in print mode, and Grok skips hooks until its folder is trusted): local settings for Claude Code, a hooks file and per-lane flags for Codex, a generated plugin for OpenCode, a generated extension for Pi, a hooks file for Antigravity CLI. Where a harness asks its user to trust hooks before it runs them, that decision stays the user's. ADE never accepts a trust prompt for the person and never passes a flag that bypasses one. What each harness gets today is in the porting guide's "What each engine gets" table, and `ade config --probe --guards` proves the secret guard on the user's own machine, for one tiny call per harness.
 
 ### 5.1 Permission modes
 
@@ -374,18 +374,18 @@ A provider is an adapter behind one call: run this role with this prompt in this
 
 - **Six harnesses and a fake.** Claude Code, Codex, OpenCode, Pi, Grok Build and Antigravity CLI are each started from an argv template in `ade.toml`, so a changed command-line flag is a config edit, not a release. The fake is built in, deterministic and free, and every test and rehearsal uses it.
 - **The meta-harness rule.** ADE packs no harness and no model runtime, and never invites a first-time install of one. It runs the vendor's own tool under the user's own login, never reads or stores that login, and can run on an API key instead: a provider's `secrets` loads a key file into that one call's environment only.
-- **A clean environment.** Each call drops what a host agent session would leak into its child, so a lane started from inside a session behaves like one started from a plain terminal, and its effort and cost are what its role says. Keys and tokens never reach a lane, apart from the harness's own.
+- **A clean environment.** Each call drops what a host agent session would leak into its child, so a lane started from inside a session behaves like one started from a plain terminal, and its effort and cost are what its role says. Host variables matching `*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PAT` or `*PASSWORD` never reach a lane, apart from the harness's own.
 - **Honest instruments.** A provider that cannot report something reads "unknown" or "not reported", never 0. An instrument that reads green over nothing is worse than none.
 
 ### 6.1 Observability: kept in, never sent out
 
 Telemetry and logs are wanted. Telemetry leaving the machine is not.
 
-- **Per call.** Each harness reports its own usage when run headless. The adapter writes one usage row per call, tagged with card, stage and role. No transcript scraping, with one exception: `ade telemetry --week` is the one reader of a harness's own session files. It reads only usage metadata (token counts, model, timestamps, entrypoint, the sidechain flag, and the ids it uses to drop duplicates), never message text, and nothing it reads leaves the machine.
+- **Per call.** Each harness reports its own usage when run headless. The adapter writes one usage row per call, tagged with card, stage and role. No transcript scraping, with two exceptions, both readers of a harness's own session files. The week meter reads Codex's `rate_limits` block from its rollout files (`telemetry.codex_limits()`). `ade telemetry --week` reads usage metadata (token counts, model, timestamps, entrypoint, the sidechain flag, and the ids it uses to drop duplicates). Neither reads message text, and nothing either reads leaves the machine.
 - **Per card and per week.** `ade telemetry` prints usage per card and per provider. Where a harness reports a weekly window, the cockpit and the status line show it against the share of the week the user allows the kit, and the conductor parks instead of waking a model once a provider is over its share.
 - **Per day.** `ade digest` is one short summary: cards landed, cards parked with their open question, and questions whose default applied.
 - **Portable format.** `ade telemetry export` writes OpenTelemetry-shaped files locally, so any OpenTelemetry tool can read them.
-- **Nothing goes out.** The kit's own code opens no network connection. Git and the harnesses do their own talking. No usage number is ever in what git carries: the one usage fact on the records branch is a yes or a no, whether a provider is over its share, with the time that lasts until.
+- **Nothing goes out.** The kit's own code opens no network connection. Git, `gh` and the harnesses do their own talking. No usage number is ever in what git carries: the one usage fact on the records branch is a yes or a no, whether a provider is over its share, with the time that lasts until.
 - **Logs.** A lane's output goes to its own log, which `ade watch` follows on any platform. At land it is kept with the most recent few, so what each engine said can be read afterwards.
 
 ## 7. Cockpits
@@ -421,14 +421,14 @@ ADE is Python 3.11 or later, standard library only, with no dependencies. The pl
 | long paths on Windows | lane folders are short: a hash and the card id |
 | shared dependency folders | a lane links them from the main checkout (a junction on Windows) instead of installing again |
 | detaching | a new session on macOS and Linux, a new process group with no console on Windows |
-| where `ade` is | hooks call `ade` when the one on PATH is this kit, and otherwise the absolute path of the one that ran `ade init`; they live in a local, untracked settings file, so the committed settings stay portable |
+| where `ade` is | hooks hold the absolute path of PATH's `ade` when it is this kit, and otherwise of the one that ran `ade init` (rerun it after moving the install); they live in a local, untracked settings file, so the committed settings stay portable |
 
 ### 8.2 Living beside other tooling
 
 A developer's machine is shared ground: other agents, other harness configurations, other projects. ADE is a good neighbour by construction, and one test reads the kit's own source to keep it so:
 
 - the command is `ade` and its variables are `ADE_*`;
-- it installs nothing machine-wide. Outside a project it writes three things only: lanes under `$ADE_WORK`, one small per-user usage file in the user's config folder, and, when the user runs `ade link`, one launcher in a per-user folder already on PATH;
+- it installs nothing machine-wide. Outside a project it writes three things only: lanes under `$ADE_WORK`, three small per-user files in the user's config folder (`meters.jsonl` and `lanes.jsonl` from telemetry, `defaults.toml` from `ade setup`), and, when the user runs `ade link`, one launcher in a per-user folder already on PATH;
 - it never edits the user's own harness settings in their home folder;
 - it starts no background service: no scheduled jobs, no daemons, no terminal multiplexer;
 - its block in `AGENTS.md` sits between markers, and the user's own instruction files are left alone, so `ade uninstall` removes everything ADE generated and loses nothing of theirs.
@@ -573,6 +573,6 @@ Two different things get called testing, and ADE keeps them apart.
 
 **Rehearsal is the main proof of the kit itself.** `ade rehearse` flies one full loop per config option on throwaway repos with the fake provider: a newcomer's first card in each starter language, an install into an existing repo, lanes side by side, each kind of stop, a resume, the graph and review switched off, a display that is not there. It reports calls, wall time and refusals. Unit tests guard edges. Rehearsals show the aircraft flies.
 
-**Rigour is by path, not by mood.** A proof-grade path runs the whole suite, in the lane and again on the merged trunk. In the kit itself that is the code that lands and pushes, because a fault there puts unreviewed or broken bytes on a remote, which is the one real harm the kit can do.
+**Rigour is by path, not by mood.** A proof-grade path runs the whole suite, in the lane and again on the merged trunk when trunk moved under the lane. In the kit itself that is the code that lands and pushes, because a fault there puts unreviewed or broken bytes on a remote, which is the one real harm the kit can do.
 
 The full guide is `docs/testing.md`.

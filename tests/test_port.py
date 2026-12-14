@@ -120,6 +120,16 @@ class SurveyTest(FixtureCase):
         self.assertIn('"$GITHUB_SHA:refs/heads/main"', flow)
         self.assertNotIn("+", flow)  # fast-forward only
 
+    def test_init_shares_node_modules_before_the_first_install(self):
+        # Guards: an ignored node_modules is shared even before it exists (lanes link it once installed).
+        self.quirks("git@github.com:someone/app.git")
+        (self.repo / "package.json").write_text('{"dependencies": {"left-pad": "1"}}\n')
+        (self.repo / "node_modules").rmdir()
+        self.git("add", "-A")
+        self.git("commit", "-qm", "not installed yet")
+        self.assertEqual(self.ade("init")[0], 0)
+        self.assertEqual(config.load(str(self.repo)).cfg["lanes"]["share"], ["node_modules"])
+
     def test_without_github_ade_push_sends_the_mirror_fast_forward_only(self):
         bare = self.tmp / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)

@@ -15,7 +15,7 @@ _IMPORT = re.compile(r"^\s*import\s*(?:\(([^)]*)\)|([^\n(]*))", re.M)
 
 def _module(root, folder):
     try:
-        m = _MODULE.search((Path(root) / folder / "go.mod").read_text(errors="replace"))
+        m = _MODULE.search((Path(root) / folder / "go.mod").read_text(encoding="utf-8-sig", errors="replace"))
     except OSError:
         return None
     return (m.group(1) or m.group(2)) if m else None

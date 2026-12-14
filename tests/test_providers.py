@@ -1,10 +1,9 @@
 # id: tests.test_providers
-# what: the seatbelt profile denies reads of each secrets glob, with every regex character escaped
+# what: provider calls stop cleanly on a vanished lane log or a big prompt, and each engine's argv carries its role flags
 # cmd: python3 -m unittest tests/test_providers.py
 # reads: ade/providers.py
 # writes: nothing
 import os
-import re
 import tempfile
 import unittest
 from unittest import mock
@@ -12,120 +11,27 @@ from unittest import mock
 from ade import providers
 
 
-def _rx(profile):
-    # the SBPL #"..." literal is raw, so the text is already the Python regex
-    return [re.compile(m) for m in re.findall(r'\(regex #"(.*)"\)\)', profile)]
-
-
-class SeatbeltProfile(unittest.TestCase):
-    def test_profile_shape_and_matching(self):
-        # Guards the profile format (header, one deny per entry) and the glob rules: * stays in a name, a bare glob
-        # matches in any directory, ~ is expanded, and regex characters in a name are literal.
-        prof = providers._seatbelt_profile(["id_rsa*", ".env.*", "~/.aws/*", "/etc/s?cret"])
-        self.assertEqual(prof.count("(deny file-read*"), 4)
-        rsa, env, aws, sec = _rx(prof)
-        self.assertTrue(rsa.search("/a/b/id_rsa.pub"))
-        self.assertFalse(rsa.search("/a/id_rsa/x"))
-        self.assertTrue(env.search("/w/.env.local"))
-        self.assertFalse(env.search("/w/xenv.local"))
-        self.assertTrue(aws.search(os.path.expanduser("~/.aws/creds")))
-        self.assertTrue(sec.search("/etc/secret"))
-        self.assertFalse(sec.search("/etc/s/cret"))
-        # Guards the SBPL raw #"..." literal: backslashes are written once (.env -> \.env), and a quote is refused.
-        prof = providers._seatbelt_profile([".env"])
-        self.assertIn(r"\.env", prof)
-        self.assertNotIn("\\\\.env", prof)
-        with self.assertRaises(ValueError):
-            providers._seatbelt_profile(['a"b'])
-
-    def test_secret_ok_allowed_after_denies_by_resolved_and_given_path(self):
-        # Guards the seatbelt rule order (last match wins): a literal allow for each existing secret_ok file under cwd comes
-        # after every deny, and only for files that exist and match.
-        with tempfile.TemporaryDirectory() as d:
-            d = os.path.realpath(d)  # a Windows 8.3 temp dir (RUNNER~1) would otherwise add a second allow line
-            for n in (".env", ".env.example"):
-                open(os.path.join(d, n), "w").close()
-            prof = providers._seatbelt_profile([".env*"], [".env.example"], d)
-        lines = prof.splitlines()
-        allow = [i for i, l in enumerate(lines) if l.startswith("(allow file-read*")]
-        self.assertEqual(len(allow), 1)
-        # The profile writes the path SBPL-escaped (backslashes, quotes), so expect it escaped (C:\ paths on Windows).
-        esc = os.path.join(d, ".env.example").replace("\\", "\\\\").replace('"', '\\"')
-        self.assertIn(esc, lines[allow[0]])
-        self.assertNotIn(os.path.join(d, ".env") + '"', prof)
-        self.assertGreater(allow[0], max(i for i, l in enumerate(lines) if l.startswith("(deny")))
-
-        # Guards that seatbelt, which matches resolved paths, gets the realpath literal as well as the path as given.
-        def esc(p):
-            return p.replace("\\", "\\\\").replace('"', '\\"')
-
-        with tempfile.TemporaryDirectory() as d:
-            d = os.path.realpath(d)
-            real = os.path.join(d, "real")
-            os.mkdir(real)
-            open(os.path.join(real, ".env.example"), "w").close()
-            link = os.path.join(d, "link")
-            try:
-                os.symlink(real, link)
-            except (OSError, NotImplementedError):
-                self.skipTest("symlinks unavailable")
-            prof = providers._seatbelt_profile([".env*"], [".env.example"], link)
-            self.assertIn('(literal "' + esc(os.path.realpath(os.path.join(link, ".env.example"))) + '")', prof)
-            self.assertIn('(literal "' + esc(os.path.join(link, ".env.example")) + '")', prof)
-
-
-class BwrapArgs(unittest.TestCase):
-    def test_hides_secrets_but_not_allowed_and_skips_dependency_and_share_trees(self):
-        # Guards the argv contract: --dev-bind / / first, one --ro-bind /dev/null per secret file, -- last, secret_ok kept visible.
-        with tempfile.TemporaryDirectory() as d:
-            for n in (".env", ".env.example", "a.txt"):
-                open(os.path.join(d, n), "w").close()
-            args = providers._bwrap_args([".env*"], [".env.example"], d, d)
-            self.assertEqual(args[:3], ["--dev-bind", "/", "/"])
-            self.assertEqual(args[-1], "--")
-            self.assertEqual(args[3:-1], ["--ro-bind", "/dev/null", os.path.join(d, ".env")])
-        # Guards the walk's pruning: a secret-named file inside node_modules or a [lanes] share folder is not covered; the root one is.
-        with tempfile.TemporaryDirectory() as d:
-            for sub in ("node_modules/x", "shared"):
-                os.makedirs(os.path.join(d, sub))
-                open(os.path.join(d, sub, ".env"), "w").close()
-            open(os.path.join(d, ".env"), "w").close()
-            args = providers._bwrap_args([".env*"], [], d, d, ["shared"])
-            self.assertEqual(args[3:-1], ["--ro-bind", "/dev/null", os.path.join(d, ".env")])
-
-
-class OsGuard(unittest.TestCase):
-    # Guards the contract: the prefix is sandbox-exec -p <profile> on macOS, bwrap args on Linux with bwrap, None elsewhere.
-    def test_three_cases(self):
+class ProviderCalls(unittest.TestCase):
+    def test_lane_log_and_big_prompt(self):
         from pathlib import Path
         from types import SimpleNamespace
-        ctx = SimpleNamespace(cfg={"guards": {"secrets": [".env*"]}}, state=Path("/x/.ade"))
-        have = lambda n: "/bin/" + n
-        for plat, which, head in (("darwin", have, "sandbox-exec"), ("linux", have, "bwrap"),
-                                  ("linux", lambda n: None, None), ("win32", have, None)):
-            with mock.patch("sys.platform", plat), mock.patch("shutil.which", which):
-                got = providers.os_guard(ctx, "/nonexistent")
-            self.assertEqual(got and got[0], head)
-            if head == "sandbox-exec":
-                self.assertEqual(got[1], "-p")
         # guards the contract: a lane log that vanishes mid-call is a provider.failed stop naming the cure, with the call recorded as failed
         import sys
         from ade.refuse import Refusal
-        if os.name == "nt":  # Windows cannot delete the log while the call holds it open
-            return
         with tempfile.TemporaryDirectory() as d:
             kill = "import os,sys;os.remove(sys.argv[1])"
             ctx = SimpleNamespace(state=Path(d), root=Path(d), cfg={"roles": {"b": {"provider": "e", "models": {"e": "m"}}},
                                                       "permissions": {"lane_mode": "x"},
                                                       "providers": {"e": {"cmd": [sys.executable, "-c", kill, str(Path(d) / "lanes" / "c1.log")]}}})
-            with mock.patch.object(providers.telemetry, "record") as rec, mock.patch.object(providers, "effort_args", return_value=[]), \
-                    mock.patch.object(providers, "compaction_args", return_value=[]), mock.patch.dict(os.environ, {"ADE_PROVIDER": ""}):
-                with self.assertRaises(Refusal) as cm:
-                    providers.call(ctx, "b", "p", d, {"id": "c1"})
-            self.assertEqual(cm.exception.code, "provider.failed")
-            self.assertIn("ade loop c1", cm.exception.cure)
-            self.assertIn("c1.log", cm.exception.cause)
-            self.assertIn("failed", rec.call_args[0][-1])
+            if os.name != "nt":  # Windows cannot delete the log while the call holds it open
+                with mock.patch.object(providers.telemetry, "record") as rec, mock.patch.object(providers, "effort_args", return_value=[]), \
+                        mock.patch.object(providers, "compaction_args", return_value=[]), mock.patch.dict(os.environ, {"ADE_PROVIDER": ""}):
+                    with self.assertRaises(Refusal) as cm:
+                        providers.call(ctx, "b", "p", d, {"id": "c1"})
+                self.assertEqual(cm.exception.code, "provider.failed")
+                self.assertIn("ade loop c1", cm.exception.cure)
+                self.assertIn("c1.log", cm.exception.cause)
+                self.assertIn("failed", rec.call_args[0][-1])
             # guards the contract: a prompt over BIG_PROMPT goes on stdin, not argv, and an OSError from Popen is a clean provider.failed stop
             ctx.cfg["roles"]["b"] = {"provider": "codex", "models": {"codex": "m"}}
             ctx.cfg["providers"] = {"codex": {"cmd": [sys.executable, "-c", "pass"]}}
@@ -141,12 +47,10 @@ class OsGuard(unittest.TestCase):
             self.assertIn("Argument list too long", cm.exception.cause)
 
     def test_template_opencode_is_guarded_and_stall_bounded(self):
-        # guards the contract that opencode lanes run under the OS read guard, with a positive stall bound below the timeout
+        # guards the contract that opencode lanes carry a positive stall bound below the timeout
         import tomllib
         from ade.config import TEMPLATE
         spec = tomllib.loads(TEMPLATE.read_text())["providers"]["opencode"]
-        self.assertEqual(spec.get("sandbox"), "os")
-        self.assertEqual(tomllib.loads(TEMPLATE.read_text())["providers"]["pi"].get("sandbox"), "os")
         self.assertTrue(0 < spec["stall"] < spec["timeout"])
         # guards the read-only reviewer: a role's args reach that engine's argv, and only the reviewer's
         from types import SimpleNamespace

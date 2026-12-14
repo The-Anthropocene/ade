@@ -9,6 +9,11 @@ import subprocess
 from ade.refuse import refuse
 
 
+def msg(ctx, text):
+    """A commit message with [git] commit_prefix in front of its first line (for repos whose commit-msg hook demands a format)."""
+    return ctx.cfg["git"].get("commit_prefix", "") + text
+
+
 def git(cwd, *args, check=True, input=None, env=None, timeout=None):
     # Bytes in and out: text mode on Windows would turn the input's LF into CRLF, which mktree reads as part of a name.
     try:

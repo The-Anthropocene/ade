@@ -8,7 +8,7 @@
 [start]
 run = "ade loop {card}"
 
-# The two waits land returns: the main checkout off trunk or with uncommitted changes. A person usually fixes it.
+# The waits land returns: the main checkout off trunk or with uncommitted changes, or an open question on the card. A person usually fixes it.
 [[stop]]
 stage = "land"
 outcome = "wait"

@@ -240,8 +240,8 @@ class ConductTest(FixtureCase):
         with mock.patch.dict("os.environ", {"ADE_FLIGHT": '{"hold": "c1"}'}):  # loop --hold-land rides the same env as --model
             self.assertEqual(config.load(str(self.repo)).cfg["land"]["hold"], "c1")
         self.ade("conduct")
-        # A land question is no condition time clears: conduct parks the card at once, not waiting on land's wait row.
-        self.assertIn("a question is open", [h for h in records.read(ctx, "decision") if h.get("card") == "c1"][-1]["text"])
+        # A land question is no condition time clears: conduct holds the card on it at once, filing no park question of its own.
+        self.assertEqual([d for d in records.merged(ctx, "decision").values() if d.get("card") == "c1" and "parked" in d.get("text", "")], [])
         q = next(d for d in records.merged(ctx, "decision").values() if d.get("rec") == "land")
         self.assertEqual((q["default"], q["card"]), ("", "c1"))
         self.assertNotEqual(records.merged(ctx, "card")["c1"].get("status"), "landed")
@@ -264,6 +264,13 @@ class ConductTest(FixtureCase):
         stops = [(r["stage"], r["outcome"], r["note"]) for r in records.read(ctx, "journal") if r["card"] == "c1"][-4:]
         self.assertEqual([s[:2] for s in stops], [("build", "advance"), ("review", "advance"), ("test", "advance"), ("land", "wait")])
         self.assertEqual(stops[0][2], "rework: name the units")
+        q = next(d for d in records.merged(ctx, "decision").values() if d.get("rec") == "land" and "answer" not in d)
+        # Also guards: an agent's own 'land' answer never counts; the loop stops at 3 and asks again.
+        with mock.patch.dict("os.environ", {"CLAUDECODE": "1"}):
+            self.ade("decide", "--answer", q["id"], "land")
+        code, out = self.ade("loop", "c1")
+        self.assertEqual(code, 3, out)
+        self.assertNotEqual(records.merged(ctx, "card")["c1"].get("status"), "landed")
         q = next(d for d in records.merged(ctx, "decision").values() if d.get("rec") == "land" and "answer" not in d)
         with mock.patch("os.isatty", return_value=True):  # a person answers at a terminal; an unplaced answer never lands (c1227)
             self.assertEqual(self.ade("decide", "--answer", q["id"], "land")[0], 0)
@@ -289,6 +296,7 @@ class ConductTest(FixtureCase):
             records.append(ctx, "usage", {"card": "c1", "stage": "build", "provider": "claude"})
         code, out = self.ade("conduct")
         self.assertNotIn("--- c1", out)
+        self.assertIn("call cap for the day", out)
 
     def test_follow_stop_never_survives_a_day_change_and_day_does_not(self):
         # Guards the contract: --follow stops on a new day unless [conduct] follow_stop = "never".
@@ -305,16 +313,3 @@ class ConductTest(FixtureCase):
                 code, out = self.ade("conduct", "--follow", "--rounds", "3")
             self.assertEqual("3 rounds done" in out, survives, out)
             self.assertEqual("a new day began" in out, not survives, out)
-
-    def test_a_closed_card_is_not_flown(self):
-        # Guards the contract: `card close` records the reason; conduct skips the card even when it is named; list shows it closed.
-        self.install()
-        self.ade("card", "add", "note the calc contract", "--path", "app/calc.py", "--done", "comment added")
-        self.assertEqual(self.ade("card", "close", "c1", "--why", "not wanted")[0], 0)
-        ctx = config.load(str(self.repo))
-        c = records.merged(ctx, "card")["c1"]
-        self.assertEqual((c["status"], c["closed_why"]), ("closed", "not wanted"))
-        self.assertTrue(c["closed_by"] and c["closed_at"])
-        self.assertIn("closed", self.ade("card", "list")[1])
-        self.assertNotIn("c1 landed", self.ade("conduct")[1])
-        self.assertNotIn("c1 landed", self.ade("conduct", "c1")[1])

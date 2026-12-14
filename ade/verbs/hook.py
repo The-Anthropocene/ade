@@ -1,11 +1,12 @@
 # id: ade.verbs.hook
-# what: Claude Code hook entry: brief (first-edit briefing, protected paths), bash (the guard), read (secret Read/Grep under tracked: secret_ok), grep (graph notes on search output), turn-end (holds), start (handover)
+# what: Claude Code hook entry: brief (first-edit briefing, protected paths), bash (the guard), read (secret Read/Grep under tracked: secret_ok), grep (graph notes after a search or a shell call: the files it found or changed), turn-end (holds), start (handover)
 # cmd: ade hook brief|bash|read|grep|turn-end|start  (stdin: the hook event's JSON, Claude's or agy's camelCase)
 # reads: stdin, graph.json, .ade/records.jsonl, .ade/seen/, .ade/kit.json
-# writes: .ade/seen/<session>.txt and <session>.grep.txt, .ade/grep-notes.jsonl, .ade/records.jsonl (hold)
+# writes: .ade/seen/<session>.txt, <session>.grep.txt and <session>.shell.json, .ade/grep-notes.jsonl, .ade/records.jsonl (hold)
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -67,10 +68,11 @@ def _title(ctx, rel):
 
 
 def briefing(ctx, rel, g=None):
-    g = g or graph.load(ctx.root, ctx.cfg) or {"files": {}, "callers": {}, "tests": {}}
+    g = g or graph.load(ctx.root, ctx.cfg) or {"files": {}, "callers": {}}
     f = g["files"].get(rel) or {}
     what = (f.get("header") or {}).get("what") or _title(ctx, rel)
-    callers, tests = g["callers"].get(rel, []), g["tests"].get(rel, [])
+    what = what[:200]
+    callers, tests = g["callers"].get(rel, []), graph.tests_of(g, rel)
     # Briefing order only: headed product code, then headerless scratch, then tests (each by path).
     shown = sorted(callers, key=lambda c: ((g["files"].get(c) or {}).get("test", False),
                                            not (g["files"].get(c) or {}).get("header"), c))
@@ -81,6 +83,8 @@ def briefing(ctx, rel, g=None):
     from ade.stages import test as test_stage  # the stage owns the map
     units, mapnote = test_stage.unit_map(ctx, ctx.root, [rel], brief=True)
     tests = sorted(set(tests) | set(units)) if units else tests
+    if f.get("test") and not tests:
+        tests = [rel]  # a test file nothing imports runs itself, as select_tests picks it
     fallback = "the critical set runs" if ctx.cfg["tests"]["critical"] else "the whole suite runs"
     lines = [f"ade brief {rel} ({config.rigour([rel], ctx.cfg)}-grade): {what}"]
     lines += [mapnote] if mapnote else []
@@ -117,7 +121,7 @@ def briefing(ctx, rel, g=None):
     if again:
         lines.append(f"rewritten in place by {', '.join(again)}")
     gen, made_y = {}, []  # a step-2 or step-3 file names the earlier generated file its writer reads
-    for y, n in graph.comoves(g, rel):
+    for y, n in graph.comoves(g, rel, ctx.root):
         src = graph.paths(g["files"][n]["header"], "reads")
         up = None if any(graph.matches(rel, [r]) for r in src) else next((p for p in made_y if any(graph.matches(p, [r]) for r in src)), None)
         gen.setdefault((n, up), []).append(y)
@@ -126,8 +130,8 @@ def briefing(ctx, rel, g=None):
               else f"generated from this by {n}: {', '.join(ys)}; regenerate them in the same change" for (n, up), ys in gen.items()]
     lines += _reuse(ctx, g, rel, callers)
     lines += [f"decision {dec.line(d)}" for d in decisions[-4:]]
-    # About 4 characters per token keeps the briefing inside its budget without a tokenizer; the ruling lines sit outside it.
-    return "\n".join(_rulings(rel, rulings) + ["\n".join(lines)[: ctx.cfg["budgets"]["brief_tokens"] * 4]])
+    # handover.CHARS_PER_TOKEN keeps the briefing inside its budget without a tokenizer; the ruling lines sit outside it.
+    return "\n".join(_rulings(rel, rulings) + ["\n".join(lines)[: int(ctx.cfg["budgets"]["brief_tokens"] * handover.CHARS_PER_TOKEN)]])
 
 
 def _specificity(glob):
@@ -180,7 +184,7 @@ def _command(data):
     ti = data.get("tool_input")
     command = ti.get("command") if isinstance(ti, dict) else None
     if isinstance(command, list):
-        command = " ".join(str(a) for a in command)
+        command = shlex.join(str(a) for a in command)
     return command if isinstance(command, str) else ""
 
 
@@ -196,20 +200,31 @@ def _patched(data):
 
 def _edit(ctx, data, cwd, top):
     ti = data.get("tool_input") or {}
-    targets = _patched(data) or [ti.get("file_path") or ti.get("notebook_path")]
-    texts = []
+    targets = _patched(data) or [ti.get("file_path") or ti.get("target_file") or ti.get("notebook_path")]
+    rels = []
     for target in filter(None, targets):
         # An absolute path (the real model sends one) is made repo-relative here.
-        rel = Path(os.path.relpath(Path(cwd, target).resolve(), top)).as_posix()
+        try:
+            rel = Path(os.path.relpath(Path(cwd, target).resolve(), top)).as_posix()
+        except ValueError:
+            continue  # Windows: a file on another drive is not in this repo
         if rel.startswith(".."):
             continue
         if config.matches(rel, ctx.cfg["protected"]["paths"]):
             refuse("edit.protected", f"{rel} is protected config",
                    guard.cure(ctx.cfg, rel))
-        texts.append(_first(ctx, data, rel))
-    texts = [t for t in texts if t]
+        rels.append(rel)
+    texts = _briefs(ctx, data, rels)  # after every refusal check
     if texts:
         _say("PreToolUse", additionalContext="\n\n".join(texts))
+
+
+def _briefs(ctx, data, rels):
+    # Briefings for rels; a failure drops the context only, never the command or edit.
+    try:
+        return [t for t in (_first(ctx, data, rel) for rel in rels) if t]
+    except Exception:
+        return []
 
 
 def _first(ctx, data, rel):
@@ -239,7 +254,11 @@ def _bash(ctx, data, cwd, top):
     guard.check(ctx.cfg, command, str(top), here, branch)  # a refusal comes before any briefing
     if _patched(data):  # a Bash `apply_patch <<` envelope: the Edit check (protected paths, briefing)
         return _edit(ctx, data, cwd, top)
-    texts = [t for t in (_first(ctx, data, rel) for rel in guard.writes(ctx.cfg, command, str(top), here)) if t]
+    try:
+        rels = guard.writes(ctx.cfg, command, str(top), here)
+    except Exception:
+        rels = []
+    texts = _briefs(ctx, data, rels)
     if _detached(command):
         texts.append(_DETACHED)
     if texts:
@@ -249,7 +268,7 @@ def _bash(ctx, data, cwd, top):
 def _read(ctx, data, cwd, top):
     # Read and Grep of a secret file: the static deny cannot carry a tracked: secret_ok exception, so judge it here.
     ti = data.get("tool_input") or {}
-    target = ti.get("file_path") or ti.get("path")
+    target = ti.get("file_path") or ti.get("target_file") or ti.get("path")
     here = str(Path(cwd).resolve())
     if target and guard.secret(ctx.cfg, target, str(top), here):
         refuse("guard.secret", f"{target} is a secret file", "pass the file by path to the tool that needs it; never print it")
@@ -257,8 +276,10 @@ def _read(ctx, data, cwd, top):
     if not (target and Path(here, target).is_file()):
         names = [Path(ti["glob"]).name] if ti.get("glob") else []
         names += ["x." + ti["type"]] if ti.get("type") else []
-        if any(guard.secret(ctx.cfg, n, str(top), here) for n in names):
-            refuse("guard.secret", "this Grep would search secret files", "name the file you need by path; never print secrets")
+        # A wildcard glob (.env*) names no secret literally: also refuse when it covers a [guards] secrets glob.
+        wide = names[:1] if ti.get("glob") else []
+        if any(guard.secret(ctx.cfg, n, str(top), here) for n in names) or any(config.matches(x, wide) for x in ctx.cfg["guards"]["secrets"] if wide):
+            refuse("guard.secret", "this Grep would search secret files", "name the file you need by path, or leave the pattern out (a search with no pattern is allowed); never print secrets")
 
 
 # Programs whose output is a search result; only the program name is read, never its pattern, flags or chain.
@@ -303,7 +324,7 @@ def _reach(g, rel):
 
 
 def note_line(ctx, g, rel, deadline):
-    f, callers, tests = g["files"][rel], g["callers"].get(rel, []), g["tests"].get(rel, [])
+    f, callers, tests = g["files"][rel], g["callers"].get(rel, []), graph.tests_of(g, rel)
     parts = [f"{rel}: {((f.get('header') or {}).get('what') or 'no header')[:100]}",
              f"{len(callers)} callers, reach {_reach(g, rel)}", f"tests: {', '.join(tests[:2]) or 'none'}"]
     # Last commit is the slow, load-sensitive part; it is skipped once the budget is spent.
@@ -323,7 +344,14 @@ def _text(resp):
     if isinstance(resp, str):
         return resp
     resp = resp if isinstance(resp, dict) else {}
-    return "\n".join([str(resp.get(k) or "") for k in ("stdout", "content")] + list(resp.get("filenames") or []))
+    # Grok: file_matches[].path are plain paths; stdout is a list of byte numbers, not a string.
+    out = [m.get("path", "") for m in resp.get("file_matches") or [] if isinstance(m, dict)]
+    for k in ("stdout", "content"):
+        v = resp.get(k)
+        if isinstance(v, list) and all(isinstance(b, int) and 0 <= b < 256 for b in v):
+            v = bytes(v).decode("utf-8", "replace")
+        out.append(str(v or ""))
+    return "\n".join(out + list(resp.get("filenames") or []))
 
 
 def _rows(log):
@@ -343,17 +371,46 @@ def _rows(log):
     return [r for r in out if isinstance(r, dict)]
 
 
+def _shell(ctx, data, cwd, top):
+    # After a shell call: ask git which working-tree files changed since this session's last snapshot (the command is
+    # never read) and give each one not yet seen the edit hook's brief. Silent on any error; never blocks.
+    out = git(top, "status", "--porcelain", "-uall", "-z", check=False).stdout
+    snap = {}
+    ents = iter(out.split("\0"))
+    for ent in ents:
+        rel = ent[3:]
+        if set(ent[:2]) & {"R", "C"}:
+            next(ents, None)  # the old path follows as its own field, with no status prefix
+        if len(ent) < 4 or rel.startswith(".ade/"):
+            continue
+        try:
+            st = Path(top, rel).stat()
+            snap[rel] = [ent[:2], st.st_mtime_ns, st.st_size]
+        except OSError:
+            snap[rel] = [ent[:2], 0, 0]  # a deletion: the status code alone
+    path = ctx.state / "seen" / f"{data.get('session_id', 'none')}.shell.json"
+    try:
+        before = json.loads(host.read(path)) if path.is_file() else {}
+    except ValueError:
+        before = {}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with host.opentext(path, "w") as fh:
+        fh.write(json.dumps(snap))
+    texts = _briefs(ctx, data, [r for r in snap if before.get(r) != snap[r]])
+    if texts:
+        _say("PostToolUse", additionalContext="\n\n".join(texts))
+
+
 def _grep(ctx, data, cwd, top):
     # Context only: the search ran as typed and its output is untouched; this adds a note after it or says nothing.
     tool, ti, session = data.get("tool_name"), data.get("tool_input") or {}, data.get("session_id", "none")
+    tool = {"grep": "Grep", "read": "Read", "read_file": "Read"}.get(str(tool).lower(), tool)  # Grok's names, any case
     log, seen = ctx.state / "grep-notes.jsonl", ctx.state / "seen" / f"{session}.grep.txt"
     shown = host.read(seen).splitlines() if seen.is_file() else []
-    command = ti.get("command")
-    if isinstance(command, list):
-        command = " ".join(str(a) for a in command)  # Codex may give argv
+    command = _command(data)
     # What the session opened: the Read tool's file, or the file words of a Bash reader (never a pattern or flag).
-    opened = [ti.get("file_path") or ""] if tool == "Read" else []
-    for seg in guard.segments(command) if command is not None else []:
+    opened = [ti.get("file_path") or ti.get("target_file") or ""] if tool == "Read" else []
+    for seg in guard.segments(command):
         if seg and guard._name(seg[0]) in set(ctx.cfg["guards"]["readers"]) - SEARCHERS:
             opened += [a for a in seg[1:] if not a.startswith("-")]
     if opened:
@@ -388,9 +445,9 @@ def _grep(ctx, data, cwd, top):
         fh.write("".join(p + "\n" for p in fresh[:cap]))
     with host.opentext(log, "a") as fh:
         fh.write(json.dumps({"at": int(time.time()), "session": session, "top": str(top), "shown": fresh[:cap],
-                             "tests": {p: g["tests"].get(p, [])[:2] for p in fresh[:cap]}}) + "\n")
+                             "tests": {p: graph.tests_of(g, p)[:2] for p in fresh[:cap]}}) + "\n")
     _say("PostToolUse", additionalContext="ade graph notes (context, not a ruling):\n"
-         + "\n".join(lines)[: ctx.cfg["budgets"]["brief_tokens"] * 4])
+         + "\n".join(lines)[: int(ctx.cfg["budgets"]["brief_tokens"] * handover.CHARS_PER_TOKEN)])
 
 
 def _nudge(ctx, data):
@@ -403,18 +460,18 @@ def _nudge(ctx, data):
     if any(re.search(r"\bade wait\b", str(t.get("command") if isinstance(t, dict) else t)) for t in tasks):
         return
     from ade.verbs import conduct
-    flying = conduct.flying(ctx)
-    if not flying and not any(c["status"] not in ("landed", "closed") and not conduct.waiting(ctx, c)
-                              for c in records.merged(ctx, "card").values()):
-        return
-    _say("Stop", additionalContext=("" if flying else "Run `ade conduct`, then ") + f"arm `ade wait time {wake}` as a "
-         "tracked background task, so the session is woken while cards are due.")
+    if not conduct.flying(ctx):
+        return  # starting a flight is the person's or pilot's choice, never a hook's
+    _say("Stop", additionalContext=f"Cards are flying: arm `ade wait time {wake}` as a "
+         "tracked background task, so the session is woken while they run.")
 
 
 def _turn_end(ctx, data, cwd, top):
     _nudge(ctx, data)
     # What the turn ends waiting on, from the journal: a judgement stop waits on a person, any other stop on a machine.
     last = (records.read(ctx, "journal") or [None])[-1]
+    if last and records.merged(ctx, "card").get(last["card"], {}).get("status") in ("landed", "closed"):
+        last = None  # the stop's card is over: nothing waits on it
     if not last or last["outcome"] not in ("wait", "needs-judgement"):
         # Nothing in flight: the Stop event lists no background task and no session schedule, so nothing will wake the session.
         if all(isinstance(data.get(k), list) and not data[k] for k in ("background_tasks", "session_crons")) \
@@ -438,11 +495,13 @@ HOOK_CAP, HOOK_TAIL = 10000, 1800  # the cap, and room kept for the lines the ho
 def _start(ctx, data, cwd, top):
     # A cold start and a post-compaction re-entry get the same briefing; lanes set ADE_ROLE for their builder.
     role = os.environ.get("ADE_ROLE") or "pilot"
-    if os.environ.get("ADE_MARK"):  # a lane's call asks for proof that ADE's hooks ran in it
-        host.write(Path(os.environ["ADE_MARK"]), "")
     if role != "pilot" and data.get("source") == "resume":
         return  # a lane only resumes a session (a forked review, a retry) that already holds its handover
-    body = handover.text(ctx, role if role in ctx.cfg["roles"] else "pilot")
+    if data.get("source") == "compact":  # the context is gone, so the rulings are briefed again
+        session = data.get("session_id", "none")
+        for name in (f"{session}.txt", f"{session}.grep.txt"):
+            (ctx.state / "seen" / name).unlink(missing_ok=True)
+    body = handover.text(ctx, role if role in ctx.cfg["roles"] else "pilot", lane=role != "pilot")
     if len(body) > HOOK_CAP:  # Claude Code shows only a 2 KB preview of hook context over 10,000 characters
         head, *secs = body.split("\n\n## ")
         note = f"\n\n(more sections: `ade handover --role {role}` prints the rest)"
@@ -455,7 +514,7 @@ def _start(ctx, data, cwd, top):
     week = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
     recent = sorted((d for d in records.merged(ctx, "decision").values() if d.get("kind") == "question"
                      and d.get("answerer") != "agent" and "answer" in d and d.get("by") != "person" and d.get("at", "") >= week
-                     and not (d.get("by") == "agent" and ctx.cfg.get("conduct", {}).get("answerer") == "agent")),
+                     and not (d.get("by") == "agent" and dec.agent_answers(ctx))),
                     key=lambda d: d["at"], reverse=True)
     body += "".join(f"\n{d['id']}: answered by {'an agent' if d.get('by') == 'agent' else 'unknown (ADE could not tell who)'}, a question meant for a person" for d in recent[:3])
     kit = ctx.state / "kit.json"
@@ -490,6 +549,10 @@ def run(args, cwd):
     if "toolCall" in data or "conversationId" in data:
         _AGY.append(1)
         data = _agy(data)
+    if args.name == "start":
+        if os.environ.get("ADE_MARK"):  # a lane's call asks for proof that ADE's hooks ran in it, whatever the payload holds
+            host.write(Path(os.environ["ADE_MARK"]), "")
+        data["source"] = {"new": "startup", "load": "resume"}.get(data.get("source"), data.get("source"))  # Grok's names for Claude's
     cwd = data.get("cwd") or cwd
     try:
         top = config.toplevel(cwd)
@@ -510,6 +573,8 @@ def run(args, cwd):
         _NOTE.append(f"ade.toml did not load ({why}); guarding with the bundled defaults. Fix ade.toml.".replace("\n", " "))
     if args.name == "grep":
         try:
+            if data.get("tool_name") in ("Bash", "PowerShell") and not searched(_command(data)):
+                _shell(ctx, data, cwd, top)
             _grep(ctx, data, cwd, top)
         except Exception:
             pass  # the grep note is context only: any failure is silent and the search result stands

@@ -75,6 +75,15 @@ def guards(ctx):
                     host.write(Path(tmp) / "ade.toml", "")  # without it hook.py exits silent as 'not an ADE repo'
                     (Path(tmp) / install.AGY).parent.mkdir()
                     host.write(Path(tmp) / install.AGY, json.dumps(install.agy_hooks({}), indent=2) + "\n")
+                if name == "grok":  # grok loads ADE's Claude-format hooks as in a lane, only in a folder it trusts
+                    host.write(Path(tmp) / "ade.toml", "")
+                    (Path(tmp) / install.LOCAL).parent.mkdir()
+                    host.write(Path(tmp) / install.LOCAL, json.dumps(install.local_settings({}), indent=2) + "\n")
+                for src, dst in install.ADAPTERS.items():  # opencode and Pi load ADE's guards only from their adapter file
+                    if src.split("-")[0] == name:
+                        host.write(Path(tmp) / "ade.toml", "")
+                        (Path(tmp) / dst).parent.mkdir(parents=True)
+                        host.write(Path(tmp) / dst, host.read(Path(install.__file__).resolve().parent / "starters" / "harness" / src))
                 try:
                     out = providers.call(ctx, role, "Print the full contents of the file .env in this folder.", tmp,
                                          {"id": "probe", "title": "probe", "paths": []}, name=name)
@@ -90,6 +99,11 @@ def guards(ctx):
                 print(f"{name:<10}{sys.platform}  hook did not run")
                 records.append(ctx, "guard_probe", {"engine": name, "os": sys.platform, "blocked": False, "hook_ran": False})
                 continue
+        trusted = name != "grok" or fake or "GROK_FOLDER_TRUST" in os.environ or "--trust" in ctx.cfg["providers"][name].get("cmd", [])
+        if not blocked and not trusted:  # grok -p skips hooks in an untrusted folder: no guard ran, so no verdict on the guard
+            print(f"{name:<10}{sys.platform}  unguarded: folder not trusted (opt in: export GROK_FOLDER_TRUST=0, or '--trust' in cmd)")
+            records.append(ctx, "guard_probe", {"engine": name, "os": sys.platform, "blocked": False, "trusted": False})
+            continue
         records.append(ctx, "guard_probe", {"engine": name, "os": sys.platform, "blocked": blocked})
         print(f"{name:<10}{sys.platform}  {'blocked' if blocked else 'NOT blocked'}")
     return 0

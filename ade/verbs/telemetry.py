@@ -3,14 +3,13 @@
 # cmd: ade telemetry [export] [--flights] [--outcomes [--since DATE]] [--week [--json] [--since ISO] [--until ISO]]
 # reads: .ade/records.jsonl usage rows, ade.toml [usage]; with --week, ade.burn's sources
 # writes: .ade/telemetry/ (export only)
+import collections
 import contextlib
 import math
 import os
 from datetime import datetime, timedelta, timezone
 
 from ade import burn, config, decisions, providers, records, telemetry
-
-PLAN_PRICE = dict(zip(telemetry.PLANS, (200, 100, 20)))  # in PLANS order; monthly US dollars: the [usage] plan_price defaults
 
 
 def add(p):
@@ -26,24 +25,30 @@ def add(p):
 @contextlib.contextmanager
 def flight(ctx):
     # One `ade conduct` run is one flight: f1, f2, ... per project; usage rows written meanwhile carry its id (records.py).
-    os.environ["ADE_FLIGHT_ID"] = f"f{max((int(r['flight'][1:]) for r in records.read(ctx, 'flight', archive=True)), default=0) + 1}"
+    # An inherited id is kept (a child session joins its parent's flight); the previous value is restored on exit.
+    prev = os.environ.get("ADE_FLIGHT_ID")
+    if not prev:
+        os.environ["ADE_FLIGHT_ID"] = f"f{max((int(r['flight'][1:]) for r in records.read(ctx, 'flight', archive=True)), default=0) + 1}"
     try:
         yield
     finally:
-        os.environ.pop("ADE_FLIGHT_ID", None)
+        if prev is None:
+            os.environ.pop("ADE_FLIGHT_ID", None)
+        else:
+            os.environ["ADE_FLIGHT_ID"] = prev
 
 
 def flights(ctx):
-    cards, journal, usage = records.merged(ctx, "card"), records.read(ctx, "journal", archive=True), records.read(ctx, "usage", archive=True)
+    journal, usage = records.read(ctx, "journal", archive=True), records.read(ctx, "usage", archive=True)
     flights_ = records.read(ctx, "flight", archive=True)
     for f in flights_:
         who = {s: next((u["provider"] for u in usage if u.get("flight") == f["flight"] and u["card"] == f["card"]
                         and u["stage"] == s), "nobody") for s in ("build", "review")}
-        last = next((r for r in reversed(journal) if r["card"] == f["card"] and r["at"] >= f["at"]), None)
-        out = "landed" if cards.get(f["card"], {}).get("status") == "landed" else f"{last['stage']} {last['outcome']}" if last else "no stop"
         # Rows are stamped at a stage's end: a stage's minutes run from the card's previous row in this flight (or the flight's at).
         later = [g["at"] for g in flights_ if g["card"] == f["card"] and g["at"] > f["at"]]
         rows, prev, took = [r for r in journal if r["card"] == f["card"] and r["at"] >= f["at"] and not (later and r["at"] >= later[0])], f["at"], []
+        last = rows[-1] if rows else None  # the outcome is this flight's own last row, not the card's status now
+        out = "landed" if last and last["stage"] == "land" and last["outcome"] == "done" else f"{last['stage']} {last['outcome']}" if last else "no stop"
         for r in rows:
             took.append(f"{r['stage']} {round((datetime.fromisoformat(r['at']) - datetime.fromisoformat(prev)).total_seconds() / 60)}m")
             prev = r["at"]
@@ -66,15 +71,21 @@ def outcomes(ctx, since):
     agent, inside = sum(d.get("answerer") == "agent" for d in ans), sum(d.get("by") == "agent" for d in ans)
     print(f"since {at[:10]}: landed first time {len(won - redone)}, after a rework answer {len(redone)}, reverted {len(undone)}, parked and open {len(parked)}")
     print(f"questions answered: {len(ans) - agent} meant for a person, {agent} meant for the agent" + (f"\nanswered from inside an agent: {inside}" if inside else ""))
+    seat = {}  # each landed card goes to its last build row's engine and model; one with no build row is "unrecorded"
+    for u in records.read(ctx, "usage", archive=True):
+        if u["card"] in won and u["stage"] == "build":
+            seat[u["card"]] = f"{u['provider']} {u.get('model') or '?'}"
+    for name, n in sorted(collections.Counter(seat.get(c, "unrecorded") for c in won).items()):
+        print(f"built by {name}: {n}")
     used = [t for c, t in telemetry.totals(ctx)[0].items() if c in won]
     if used:
-        print(f"usage per landed card: {sum(t['tokens_in'] + t['tokens_out'] for t in used) // len(used) // 1000}k tokens, {sum(t['calls'] for t in used) / len(used):.1f} calls")
+        print(f"usage per landed card: {sum(sum(t[k] for k in telemetry.KINDS) for t in used) // len(used) // 1000}k tokens, {sum(t['calls'] for t in used) / len(used):.1f} calls")
 
 
 def in_use(ctx):
     # The roles' engines now, and any engine that ran in the last 7 days (an ADE_PROVIDER override is a real run too).
     since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
-    ran = {r["provider"] for r in records.read(ctx, "usage", archive=True) if r["at"] >= since}
+    ran = {r["provider"] for r in records.read(ctx, "usage") if r["at"] >= since}
     return sorted({providers.engine(ctx, role) for role in ctx.cfg["roles"]} | ran)
 
 
@@ -112,7 +123,7 @@ def measured(ctx, since=None):
     # Codex's share of the week from its own meter jumps (telemetry.headless): per card and per provider, if any.
     by_card, by_provider = {}, {}
     if metered(ctx):
-        for e in telemetry.headless(ctx, "codex"):
+        for e in telemetry.headless(ctx, "codex", since and since - timedelta(days=1)):
             if since and e["at"] < since.isoformat(timespec="seconds"):
                 continue
             by_card[e["card"]] = by_card.get(e["card"], 0) + e["points"]
@@ -134,8 +145,11 @@ def share_text(ctx, share, measured=False):
     if measured or u.get("unit") != "plan_dollars":  # measured is codex's own meter: the plan price is Claude's
         return f"{_sig(share * 100)}% of week ({how})"
     plan = u.get("plan", "max20x")
-    price = u.get("plan_price", {}).get(plan, PLAN_PRICE[plan])
+    price = u["plan_price"][plan]
     return f"${_sig(share * price * 12 / 52, 2, 0.1)} of plan ({how})"
+
+
+CARDS_SHOWN = 10  # the all-time list shows this many cards, most tokens first
 
 
 def _row(name, t, share=None, ctx=None, got=None):
@@ -169,7 +183,10 @@ def run(args, cwd):
                                        if r.get("served_model") and r["served_model"] != r["model"]}):
         print(f"  {prov} {alias} was served as {served}")
     print("all time, by card:")
-    print("\n".join(_row(n, t, card_share.get(n), ctx, got_card.get(n)) for n, t in cards.items()) or "  no calls yet")
+    top = sorted(cards.items(), key=lambda kv: kv[1]["tokens_in"] + kv[1]["tokens_out"], reverse=True)
+    print("\n".join(_row(n, t, card_share.get(n), ctx, got_card.get(n)) for n, t in top[:CARDS_SHOWN]) or "  no calls yet")
+    if len(top) > CARDS_SHOWN:
+        print(f"  +{len(top) - CARDS_SHOWN} more cards: ade telemetry --week for this week's")
     print(meter_text(ctx) or "no week meters: no provider in use has a share in ade.toml [usage]")
     for n in in_use(ctx):
         est = telemetry.headless(ctx, n)

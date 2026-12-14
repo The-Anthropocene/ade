@@ -19,7 +19,7 @@ From a shell, the same line starts with `claude plugin install`.
 - `ade --version`, to see whether ADE is already installed.
 - `uv tool install atlas-ade` (or `pipx install atlas-ade`), only after asking you. This fetches the atlas-ade package from PyPI.
 - `ade init --dry-run` in a repository you already have, so you see what would change before anything is written.
-- `ade init`, which writes `ade.toml`, ADE's hooks and a first graph of your code, and commits them. It also rebuilds the allow and deny lists in `.claude/settings.json` from `ade.toml`. In a repository you already have, the dry run names every rule that would go, and Claude asks you which to keep before anything is written.
+- `ade init`, which writes `ade.toml`, ADE's hooks and a first graph of your code, and commits them. In a repository you already have, a first init keeps your own rules from `.claude/settings.json` and writes them into `ade.toml`; the dry run names them ("keeping N rule(s)"), so review them.
 - `ade rehearse`, if you want a full loop that spends no usage.
 
 The plugin has no hooks, no server and no scripts, and it sends nothing anywhere. ADE itself needs no account, and nothing phones home.

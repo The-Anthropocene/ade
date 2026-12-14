@@ -9,7 +9,7 @@ from ade.gitx import git
 from ade.refuse import refuse
 
 # No prompt can be answered from a hook or a lane, so git fails at once instead of waiting on a password.
-QUIET = {"GIT_TERMINAL_PROMPT": "0"}
+QUIET = records.QUIET
 
 
 def remote(ctx):
@@ -71,7 +71,10 @@ def push(ctx, dry=False, trunk=True):
     name = remote(ctx)
     if name is None:
         return None
-    rows = _send(ctx, name, refs(ctx, trunk), dry)
+    want = refs(ctx, trunk)
+    if not want:  # a bare `git push <remote>` would push git's default branch, which pr mode exists to prevent
+        return []
+    rows = _send(ctx, name, want, dry)
     if not dry and any(f == "!" and d == f"refs/heads/{records.BRANCH}" for d, f, _ in rows):
         ctx.renumbered.update(_reconcile(ctx, name))
         again = {d: (d, f, s) for d, f, s in _send(ctx, name, [f"refs/heads/{records.BRANCH}"], dry)}
@@ -79,8 +82,11 @@ def push(ctx, dry=False, trunk=True):
     bad = [(d, s) for d, f, s in rows if f == "!"]
     if bad:
         main = f"refs/heads/{ctx.cfg['git']['main']}"
-        cure = (f"git pull --no-rebase {name} {ctx.cfg['git']['main']} (a merge, never a rebase), test, then `ade push`"
-                if any(d == main for d, _ in bad) else "a pushed tag is never moved: tag the commit under a new name")
+        if all(s.startswith("[remote rejected]") for _, s in bad):  # the remote's own rule (a protected trunk), not a race
+            cure = 'the remote refuses this push by rule: set `[git] push = "pr"` in ade.toml so a landing opens a PR instead'
+        else:
+            cure = (f"git pull --no-rebase {name} {ctx.cfg['git']['main']} (a merge, never a rebase), test, then `ade push`"
+                    if any(d == main for d, _ in bad) else "a pushed tag is never moved: tag the commit under a new name")
         refuse("push.rejected", f"{name} refused {', '.join(f'{d} ({s})' for d, s in bad)}; nothing was forced", cure)
     return rows
 

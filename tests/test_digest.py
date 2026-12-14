@@ -28,9 +28,9 @@ class DigestTest(FixtureCase):
         self.assertLess(len(out.splitlines()), 10)
         self.assertNotIn("evidence:", out)
         # A revert commit after the landed record reads 'reverted'; a later landed record reads 'landed' again.
-        # Anchored to noon UTC on one date, so no clock time can move a stamp into another day.
+        # Anchored to 00:30 UTC (west of UTC that is still the previous local day) on one date, so no clock time can move a stamp into another day.
         day = datetime.now(timezone.utc).date().isoformat()
-        now = datetime.fromisoformat(day + "T12:00:00+00:00")
+        now = datetime.fromisoformat(day + "T00:30:00+00:00")
         at = lambda s: (now - timedelta(seconds=s)).isoformat(timespec="seconds")
         records.append(ctx, "card", {"id": "c3", "status": "landed", "at": at(120)})
         when = {"GIT_COMMITTER_DATE": at(60), "GIT_AUTHOR_DATE": at(60)}

@@ -58,10 +58,13 @@ def emit(ctx, text, cmd="", rc=None, card=None):
     if len(lines) <= c["cap_lines"] and len(text) <= c["cap_bytes"]:
         return text
     qid = store(ctx, text, cmd, rc, card)
+    clip = lambda xs: [x[:400] for x in xs]  # one huge line (minified output) must not slip past the cap
+    if len(lines) <= c["head"] + c["tail"]:  # head and tail would overlap: show every line once
+        return "\n".join(clip(lines) + [f"[stored as {qid}, {len(lines)} lines: `ade q show {qid} --page 2`, "
+                                        f"`ade q grep {qid} PATTERN`]"])
     head, tail = lines[: c["head"]], lines[-c["tail"]:]
     middle = lines[c["head"]: -c["tail"]]
     errs = [f"{c['head'] + i + 1}: {x[:200]}" for i, x in enumerate(middle) if _ERR.search(x)][:10]
-    clip = lambda xs: [x[:400] for x in xs]  # one huge line (minified output) must not slip past the cap
     return "\n".join(clip(head) + [f"... {len(middle)} lines not shown"
                                    + (f"; error-looking lines among them:\n" + "\n".join(errs) if errs else "")]
                      + clip(tail) + [f"[stored as {qid}, {len(lines)} lines: `ade q show {qid} --page 2`, "
@@ -125,7 +128,7 @@ def _refresh(ctx, con):
         con.executemany("INSERT INTO files VALUES (?, ?, ?, ?)",
                         [(p, f["lang"], int(f["test"]), (f["header"] or {}).get("what")) for p, f in g["files"].items()])
         edges = [("imports", p, d) for p, f in g["files"].items() for d in f["imports"]]
-        edges += [(kind, src, dst) for kind in ("tests", "docs", "binds") for dst, srcs in g.get(kind, {}).items()
+        edges += [(kind, src, dst) for kind in ("seeds", "docs", "binds") for dst, srcs in g.get(kind, {}).items()
                   for src in srcs]
         con.executemany("INSERT INTO edges VALUES (?, ?, ?)", edges)
     con.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", stamp.items())

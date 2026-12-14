@@ -1,7 +1,7 @@
 # id: ade.burn
 # what: the 7-day burn as one command: this machine's Claude Code and Codex token use, per day and by surface, thread, model and class, priced in meter points
 # cmd: ade telemetry --week [--json] [--since ISO] [--until ISO]
-# reads: $CLAUDE_CONFIG_DIR or ~/.claude projects/**/*.jsonl (usage, model, timestamp, entrypoint, isSidechain only), $CODEX_HOME or ~/.codex sessions token counts, .ade/records.jsonl usage rows and the machine lanes.jsonl (lane labels), ade/meter.json, the meter readings (telemetry.readings)
+# reads: grok usage rows in .ade/records.jsonl, $CLAUDE_CONFIG_DIR or ~/.claude projects/**/*.jsonl (usage, model, timestamp, entrypoint, isSidechain only), $CODEX_HOME or ~/.codex sessions token counts, .ade/records.jsonl usage rows and the machine lanes.jsonl (lane labels), ade/meter.json, the meter readings (telemetry.readings)
 # writes: -
 import json
 import os
@@ -73,7 +73,7 @@ def rows(ctx, since, info=None, until=None, bare=False):
     last = {}
     for f in sorted((home / "sessions").glob("*/*/*/rollout-*.jsonl")):
         prev = defaultdict(int)
-        for line in _lines(f.parent, f.name):
+        for line in _lines(f.parent, f.name, since):
             r = _json(line, '"token_count"')
             p = (r or {}).get("payload") or {}
             tot = (p.get("info") or {}).get("total_token_usage")
@@ -87,6 +87,11 @@ def rows(ctx, since, info=None, until=None, bare=False):
             if since <= at <= (until or at) and min(d.values()) >= 0 and any(d.values()):
                 out.append({"at": at, "day": at.astimezone(timezone.utc).date().isoformat(), "model": "codex", "surface": "codex",
                             "thread": "main", "priced": False, **d})
+    for u in records.read(ctx, "usage"):  # grok keeps no transcript read here: its rows are the usage rows each lane call wrote
+        at = telemetry._when(u.get("at"))
+        if u.get("provider") == "grok" and at and since <= at <= (until or at) and any(u.get(k) for k in telemetry.KINDS):
+            out.append({"at": at, "day": at.astimezone(timezone.utc).date().isoformat(), "model": "grok", "surface": "grok",
+                        "thread": "main", "priced": False, **{k: u.get(k) or 0 for k in telemetry.KINDS}})
     return out
 
 
@@ -100,20 +105,6 @@ def _meter_at(ctx, name, until):
     if last.get("week_resets") and (resets is None or resets <= until):
         return "reset", None, None, None
     return ("stale" if until - seen > telemetry.STALE else "ok"), last["week"], last.get("five_hour"), last.get("week_resets")
-
-
-def _card_totals(ctx, start, until):
-    # telemetry.totals' per-card sums; given `until`, only usage rows at or before it.
-    if not until:
-        return telemetry.totals(ctx, since=start)[0]
-    out = {}
-    for r in records.read(ctx, "usage", archive=True):
-        if start <= telemetry._at(r) <= until:
-            t = out.setdefault(r["card"], {"calls": 0, "wall_s": 0.0, **dict.fromkeys(telemetry.KINDS, 0)})
-            t["calls"] += 1
-            for k in (*telemetry.KINDS, "wall_s"):
-                t[k] += r.get(k, 0)
-    return out
 
 
 def week(ctx, since=None, until=None, bare=False):
@@ -143,7 +134,7 @@ def week(ctx, since=None, until=None, bare=False):
             e.update(first_seen=min(e["first_seen"], r["at"]), last_seen=max(e["last_seen"], r["at"]), tokens=e["tokens"] + r["tokens"])
     odd = [{**e, "first_seen": e["first_seen"].isoformat(timespec="seconds"), "last_seen": e["last_seen"].isoformat(timespec="seconds")} for _, e in sorted(odd.items())]
     cards = {c: {"calls": t["calls"], "tokens": sum(t[k] for k in telemetry.KINDS), "wall_s": round(t["wall_s"], 1)}
-             for c, t in sorted(({} if bare else _card_totals(ctx, start, until)).items(), key=lambda x: -sum(x[1][k] for k in telemetry.KINDS))}
+             for c, t in sorted(({} if bare else telemetry.totals(ctx, since=start, until=until)[0]).items(), key=lambda x: -sum(x[1][k] for k in telemetry.KINDS))}
     full = {k: sum(r[k] for r in data) for k in ("tokens", "points", *telemetry.KINDS)}
     total = {k: round(v, 3) for k, v in full.items()}
     meters = {n: {"state": s, "week": w, "five_hour": f} for n in ("claude", "codex") if not bare for s, w, f in [(_meter_at(ctx, n, until) if until else telemetry.reading(ctx, n))[:3]] if s != "none"}

@@ -3,8 +3,10 @@
 # cmd: -
 # reads: lane worktree
 # writes: $ADE_WORK lanes (with this machine's .claude/settings.local.json, .agents/hooks.json and [lanes] share links), ade/<card> branch,
-#   an ade block in .git/info/exclude
+#   an ade block in .git/info/exclude, ade-share.json (the share folders' entry names) in each lane's git dir
+import json
 import os
+import shutil
 from pathlib import Path
 
 from ade import host
@@ -50,22 +52,73 @@ def unexclude(ctx):
     _exclude(ctx, [])  # `ade uninstall`: the block goes, the user's own lines stay
 
 
+def submodules(ctx, tree):
+    """A worktree leaves submodule folders empty: when .gitmodules is tracked, check them out, or refuse naming the command."""
+    if git(tree, "ls-files", "--error-unmatch", ".gitmodules", check=False).returncode:
+        return
+    cmd = ["git", "submodule", "update", "--init", "--recursive"]
+    r = git(tree, *cmd[1:], check=False)
+    if r.returncode:
+        last = (r.stderr.strip() or r.stdout.strip()).splitlines()[-1:] or ["no output"]
+        refuse("lane.refused", f"submodules would be missing in {tree}: `{' '.join(cmd)}` failed ({last[0]})",
+               f"run `{' '.join(cmd)}` in {tree} (or fix the submodule url), then rerun the same ade command")
+
+
+def _entries(d):
+    # The names a share folder holds: its top level, or for a .venv its site-packages (where pip writes).
+    sp = sorted(d.glob("lib/python*/site-packages")) if d.name == ".venv" else []
+    return sorted(e.name for e in (sp[0] if sp else d).iterdir()) if d.is_dir() else []
+
+
+def _snap(lp):
+    r = git(lp, "rev-parse", "--absolute-git-dir", check=False) if lp.is_dir() else None
+    return Path(r.stdout.strip()) / "ade-share.json" if r and r.returncode == 0 and r.stdout.strip() else None
+
+
 def share(ctx, lp):
     """Link each [lanes] share folder (dependencies such as node_modules or .venv, gitignored so a worktree lacks
     them) from the main checkout into the worktree, so its tests run without a fresh install."""
     names = ctx.cfg.get("lanes", {}).get("share", [])
     if names:
         _exclude(ctx, names)
+    seen = {}
     for n in names:
         src, dst = ctx.root / n, lp / n
-        if src.is_dir() and not dst.exists() and not host.is_link(dst):
+        if dst.exists() or host.is_link(dst):
+            continue
+        if src.is_dir():
             host.link_dir(src, dst)
+            seen[n] = _entries(src)
+        elif src.is_file():  # a file such as .env: the lane's own copy, so an edit there never reaches the main checkout
+            shutil.copy2(src, dst)
+    snap = _snap(lp) if seen else None
+    if snap:
+        try:
+            seen = {**json.loads(snap.read_text()), **seen}  # a folder added to [lanes] share later keeps the earlier names
+        except (OSError, ValueError):
+            pass
+        snap.write_text(json.dumps(seen))
 
 
 def unshare(ctx, lp):
     # Before a worktree goes: removing the link first means nothing ever deletes through it into the main checkout.
+    snap = _snap(lp)
+    try:
+        seen = json.loads(snap.read_text()) if snap else {}
+    except (OSError, ValueError):
+        seen = {}
     for n in ctx.cfg.get("lanes", {}).get("share", []):
-        host.unlink_dir(lp / n)
+        p = lp / n
+        if n in seen and host.is_link(p):
+            new = sorted(x for x in set(_entries(ctx.root / n)) - set(seen[n]) if not x.startswith("."))  # a dot name is a tool cache (.vite), not an install
+            if new:
+                print(f"note: lane {lp.name} wrote into the main checkout's {n}: {', '.join(new)}")
+        elif n in seen and p.is_dir():
+            print(f"note: lane {lp.name} stopped sharing {n}: its link was replaced by a real folder (npm 10 does this)")
+        if p.is_dir():
+            host.unlink_dir(p)  # a folder link: Windows removes even a folder symlink with rmdir, not unlink
+        elif p.is_symlink() or p.is_file():
+            p.unlink()  # a file: the lane's own copy (or an older link) goes, never the original
 
 
 def rename(ctx, old, new):
@@ -93,6 +146,12 @@ def run(ctx, c):
                    f"git -C {lp} checkout -b {branch(c['id'])}")
         _hooks(ctx, lp)
         share(ctx, lp)
+        t = main(ctx)  # a lane with no commits of its own and a clean tree follows trunk, so a parked card builds on today's
+        ahead = git(lp, "rev-list", "--count", f"refs/heads/{t}..HEAD", check=False).stdout.strip()
+        behind = git(lp, "rev-list", "--count", f"HEAD..refs/heads/{t}", check=False).stdout.strip()
+        if ahead == "0" and behind.isdigit() and int(behind) > 0 and not git(lp, "status", "--porcelain", check=False).stdout.strip():
+            if git(lp, "merge", "--ff-only", t, check=False).returncode == 0:
+                return Result("advance", "; ".join(filter(None, [f"lane {lp}", moved(ctx, c)])))
         return Result("advance", f"lane {lp}")
     have = git(ctx.root, "branch", "--list", branch(c["id"]))
     if not have and git(ctx.root, "rev-parse", "-q", "--verify", f"refs/heads/{main(ctx)}", check=False).returncode:
@@ -109,13 +168,16 @@ def run(ctx, c):
     if git(ctx.root, "rev-parse", "-q", "--verify", f"refs/remotes/{remote}/{t}", check=False).returncode == 0:
         n = git(ctx.root, "rev-list", "--count", f"refs/heads/{t}..refs/remotes/{remote}/{t}", check=False).stdout.strip()
         if n.isdigit() and int(n) > 0:
+            up = git(ctx.root, "rev-list", "--count", f"refs/remotes/{remote}/{t}..refs/heads/{t}", check=False).stdout.strip()
+            pull = f"git pull --no-rebase {remote} {t}" if up.isdigit() and int(up) > 0 else "git pull --ff-only"  # diverged: ff-only fails
             refuse("lane.refused", f"{t} is {n} commits behind {remote}/{t}, so the lane would rebuild work already landed there",
-                   f"git pull --ff-only, then `ade loop {c['id']}`")
+                   f"{pull}, then `ade loop {c['id']}`")
     try:
         lp.parent.mkdir(parents=True, exist_ok=True)
         probe = lp.parent / f".ade-probe-{c['id']}"  # an existing folder may still be unwritable
         probe.write_text("")
         probe.unlink()
+        git(ctx.root, "worktree", "prune", check=False)  # a lane folder deleted by hand leaves git a stale registration
         git(ctx.root, "worktree", "add", *args)
     except OSError as e:
         refuse("lane.work_unwritable", f"cannot write the lane folder {lp.parent} ({e.strerror or e}); the engine's sandbox "
@@ -124,6 +186,7 @@ def run(ctx, c):
                "~/.codex/config.toml), or set ADE_WORK to a writable folder outside the repo")
     _hooks(ctx, lp)
     share(ctx, lp)
+    submodules(ctx, lp)
     # The pick: say if main moved under the card's paths since it was written, so the builder rereads them, and if
     # the card names code its files do not hold. Both are notes, never stops; the builder is told the second too.
     notes = [moved(ctx, c)] + [f"{c['id']} names {', '.join(missing)}, not yet in its files"

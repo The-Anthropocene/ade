@@ -121,11 +121,13 @@ def strip(ctx, env=None, launch=None):
     engine = agent.answerer(env).get("engine")
     if os.environ.get("ADE_PROVIDER") == "fake" if env is None else env.get("ADE_PROVIDER") == "fake":
         return  # a rehearsal (or a test) never opens a terminal
+    if engine is None and sys.stdout.isatty():
+        return  # a person at their own terminal needs no extra window
     if band == "off" or not (band == "terminal" or engine in ("codex", "opencode", "agy")):
         return
     command = f"{install.ade_cmd()} cockpit --follow --mode cli"
     try:
-        if on(ctx) == "herdr" or orca.reachable():
+        if on(ctx) == "herdr" or ("orca" not in parts.off(ctx.cfg) and orca.reachable()):
             return board(ctx)
         if sandboxed(env):  # macOS: open -a Terminal would raise "Sandbox is not allowed to open documents"; Windows: a console on a hidden desktop is never seen
             why = "on a hidden desktop" if sys.platform == "win32" else "sandboxed"

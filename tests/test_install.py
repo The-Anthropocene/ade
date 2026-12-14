@@ -15,6 +15,11 @@ from ade.verbs import graph, hook, init  # noqa: F401  (imported so the graph re
 from tests.helpers import FixtureCase
 
 
+def _blocking(settings):
+    """Commands whose hook says onFailure == "block": exactly the install._GUARDS hooks fail closed, the rest open."""
+    return [h["command"] for v in settings["hooks"].values() for e in v for h in e["hooks"] if h.get("onFailure") == "block"]
+
+
 class InstallTest(FixtureCase):
     def test_init_commits_only_its_own_files_and_no_commit_commits_nothing(self):
         # Guards the contract: init's commit holds exactly the files it wrote, so the person's other changes stay theirs;
@@ -47,6 +52,7 @@ class InstallTest(FixtureCase):
         self.assertNotIn("settings.local.json", self.git("ls-files"))
         commands = [h["command"] for v in local["hooks"].values() for e in v for h in e["hooks"]]
         self.assertTrue(commands and all(c.startswith(install.ade_cmd() + " ") for c in commands), commands)
+        self.assertEqual(sorted(_blocking(local)), sorted([c for c in commands if c.endswith(install._GUARDS)]))
         before = self.git("status", "--porcelain")
         self.assertEqual(self.ade("init")[0], 0)
         self.assertEqual(self.git("status", "--porcelain"), before)
@@ -120,6 +126,7 @@ class InstallTest(FixtureCase):
         self.assertEqual(got["PostToolUse"][0], mine)
         flat = sorted((ev, e.get("matcher"), h["command"]) for ev, v in got.items() for e in v for h in e["hooks"] if h["command"] != "npx mine")
         self.assertEqual(flat, sorted((ev, m, f"{install.ade_cmd()} {verb}") for ev, m, verb in install.HOOKS))
+        self.assertEqual(sorted(_blocking(json.loads(cp.read_text()))), sorted([c for _, _, c in flat if c.endswith(install._GUARDS)]))
         self.assertIn(".codex/hooks.json", (self.repo / ".gitignore").read_text().splitlines())
         self.assertEqual(self.ade("uninstall")[0], 0)
         self.assertEqual(json.loads(cp.read_text()), {"hooks": {"PostToolUse": [mine]}})
@@ -143,6 +150,7 @@ class InstallTest(FixtureCase):
                                             {"matcher": "Bash", "hooks": [{"type": "command", "command": "npx expo-hook"}]}]}
         sp.write_text(json.dumps(settings))
         lp.write_text(json.dumps({"permissions": {"allow": ["Bash(npm test)"]}}))  # Claude Code's own local approvals
+        self.git("commit", "-qam", "older init")  # the older init's settings are committed (c1804 refuses uncommitted edits)
         self.assertEqual(self.ade("init")[0], 0)
         settings, local = json.loads(sp.read_text()), json.loads(lp.read_text())
         self.assertEqual(settings["hooks"], {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "npx expo-hook"}]}]})
@@ -181,13 +189,14 @@ class InstallTest(FixtureCase):
         other.write_text("#!/usr/bin/env python3\nfrom ade.cli import main\n")
         with mock.patch("shutil.which", return_value=str(other)), mock.patch.object(sys, "argv", [str(exe)]):
             self.assertEqual(install.ade_cmd(), want)
-        # Once PATH's ade is this kit, init writes the short form over the path, never beside it.
+        # Once PATH's ade is this kit, init writes its absolute quoted path (bare `ade` fails in a shell whose PATH lacks
+        # the install dir) over the old hooks, never beside them.
         mine = Path(install.__file__).resolve().parent.parent / "bin" / "ade"
         with mock.patch("shutil.which", return_value=str(mine)):
-            self.assertEqual(install.ade_cmd(), "ade")
+            self.assertEqual(install.ade_cmd(), f'"{mine.as_posix()}"')
             self.install()
         commands = [h["command"] for v in json.loads(lp.read_text())["hooks"].values() for e in v for h in e["hooks"]]
-        self.assertEqual(sorted(commands), sorted(f"ade {verb}" for _, _, verb in install.HOOKS))
+        self.assertEqual(sorted(commands), sorted(f'"{mine.as_posix()}" {verb}' for _, _, verb in install.HOOKS))
 
     def test_settings_rules_are_exactly_ade_toml_and_a_false_key_drops_a_template_rule(self):
         # Guards the contract: permissions in settings.json and the lane settings are what ade.toml owns, no more.
@@ -245,6 +254,7 @@ class InstallTest(FixtureCase):
         # The user's own pieces sit beside ade's in every shared file; uninstall must leave exactly those.
         (self.repo / "AGENTS.md").write_text("# Our agents\n\nBe kind.\n")
         (self.repo / ".gitattributes").write_text("*.png binary\n")
+        self.git("add", "AGENTS.md", ".gitattributes"); self.git("commit", "-qm", "ours")  # c1804: init refuses uncommitted edits
         self.install()
         oc, pi = self.repo / ".opencode/plugin/ade.ts", self.repo / ".pi/extensions/ade.ts"
         self.assertFalse(oc.exists() or pi.exists())  # a claude-only project gets neither adapter
@@ -287,5 +297,8 @@ class InstallTest(FixtureCase):
         self.assertTrue((self.repo / "ade.toml").is_file())
         self.assertTrue((self.repo / ".ade/records.jsonl").is_file())
         self.assertEqual(self.ade("uninstall")[0], 0)  # a second uninstall is harmless
-        self.assertEqual(self.ade("init")[0], 0)  # and back again
+        self.assertIn(".ade/", (self.repo / ".gitignore").read_text().splitlines())  # kept records stay ignored, so git add -A never commits them
+        self.git("add", "-A"); self.git("commit", "-qm", "uninstalled")  # the person commits the uninstall (c1804: init refuses uncommitted edits)
+        code, out = self.ade("init")
+        self.assertEqual(code, 0, out)  # and back again
         self.assertTrue((self.repo / "graph.json").is_file())

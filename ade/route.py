@@ -3,13 +3,12 @@
 # cmd: -
 # reads: ade/route.toml, ade/stages/*.py and ade/*.py source, the verbs' own parsers, graph binds
 # writes: -
-import ast
 import contextlib
 import io
 import shlex
 import tomllib
 
-from ade import cli, graph, host, stages, wait
+from ade import budget, cli, graph, host, stages, wait
 from ade.config import KIT
 
 FILE = KIT / graph.ROUTE
@@ -32,11 +31,8 @@ def pick(rows, stage, outcome, code=None):
 def _calls(name):
     # Constant first arguments of every call to `name` in the kit's source: Result("wait", ...) or refuse("x.y", ...).
     found = {}
-    for p in sorted((KIT / "ade").rglob("*.py")):
-        for node in ast.walk(ast.parse(host.read(p))):
-            if (isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", None)) == name
-                    and node.args and isinstance(node.args[0], ast.Constant)):
-                found.setdefault(p.stem, set()).add(node.args[0].value)
+    for p, node in budget.kit_calls(name):
+        found.setdefault(p.stem, set()).add(node.args[0].value)
     return found
 
 

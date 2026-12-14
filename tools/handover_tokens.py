@@ -26,9 +26,8 @@ def tokens(ctx, name, prompt, cwd):
     _, u = telemetry.parse(r.stdout)
     if "tokens_in" not in u:
         sys.exit(f"{name} reported no usage (exit {r.returncode}): {(r.stderr or r.stdout).strip()[-300:]}")
-    # Claude counts cache reads and writes apart from input_tokens; Codex's input_tokens already includes its cache.
-    extra = u.get("cache_read", 0) + u.get("cache_write", 0) if name == "claude" else 0
-    return u["tokens_in"] + extra
+    # tokens_in excludes cache for every engine (telemetry.parse takes Codex's cached tokens out of its input), so add it back.
+    return u["tokens_in"] + u.get("cache_read", 0) + u.get("cache_write", 0)
 
 
 def main():

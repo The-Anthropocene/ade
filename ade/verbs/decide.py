@@ -1,18 +1,20 @@
 # id: ade.verbs.decide
 # what: rulings that govern path globs, and questions for a person with a recommendation, a default and a deadline
-# cmd: ade decide --path GLOB TEXT | ade decide --standing TEXT | ade decide --import FILE.jsonl | ade decide --ask TEXT --rec R --default D --by DATE|Nd [--card CARD] | ade decide --answer ID TEXT | ade decide --retire ID --why TEXT [--superseded-by ID] | ade decide --list|--rulings|--queue|--desk|--show ID
+# cmd: ade decide --path GLOB TEXT [--review DATE|Nd] | ade decide --standing TEXT [--review DATE|Nd] | ade decide --import FILE.jsonl | ade decide --ask TEXT --rec R --default D --by DATE|Nd [--card CARD] | ade decide --answer ID TEXT | ade decide --note ID TEXT | ade decide --retire ID --why TEXT [--superseded-by ID] | ade decide --list|--rulings|--queue|--desk|--show ID
 # reads: .ade/records.jsonl
 # writes: .ade/records.jsonl (decision rows), .ade/logs/<card>.dropped.patch (a dropped card's lane work); removes that lane and its ade/<card> branch
 import json
+import os
+import sys
 from datetime import timedelta
 
-from ade import config, host, records
+from ade import config, decisions, host, records
 from ade.decisions import FORMS, REVIEW_DAYS, book, line, queue, state, waiting, waiting_line, when, who
 from ade.lib.agent import answerer
 from ade.lib.askcard import warn_unlinked
 from ade.gitx import git
 from ade.refuse import Refusal, refuse
-from ade.stages import branch, lane, lane_path, main
+from ade.stages import branch, card, lane, lane_path, main
 
 
 def add(p):
@@ -29,6 +31,7 @@ def add(p):
     p.add_argument("--review", help="with a new ruling, the date to review it: YYYY-MM-DD, or Nd from today (default 90d)")
     p.add_argument("--superseded-by", metavar="ID", help="with --retire, the ruling that replaces it")
     p.add_argument("--answer", metavar="ID", help="answer question ID with TEXT; land, retry and accept questions take only their listed forms (land, 'rework: TEXT', 'retry: NOTE', accept, drop)")
+    p.add_argument("--note", metavar="ID", help="add a dated note with TEXT to open question ID without answering it; --show, --queue and --desk print notes under the question")
     p.add_argument("--list", action="store_true", help="every ruling and question")
     p.add_argument("--show", metavar="ID", help="one decision in full: its line, then its whole text")
     p.add_argument("--import", dest="import_file", metavar="FILE", help="record rulings from a JSONL file (text, paths, source, date), once per source")
@@ -37,9 +40,16 @@ def add(p):
     p.add_argument("--desk", action="store_true", help="walk the open questions one at a time: Enter takes the recommendation, s skips, q stops")
 
 
+def show(d):
+    """A decision's line, then its notes (an open question's, oldest first, newest last)."""
+    print(line(d))
+    for n in d.get("notes") or []:
+        print(f"  note {n['date']} by {n['by']}: {n['text']}")
+
+
 def reviewed(s):
     """The review date a new ruling stores: --review DATE|Nd, else 90 days on."""
-    return (when(s) if s else records.today() + timedelta(days=REVIEW_DAYS)).isoformat()
+    return (when(s, "--review") if s else records.today() + timedelta(days=REVIEW_DAYS)).isoformat()
 
 
 def fit(ctx, n, standing=0):
@@ -118,7 +128,11 @@ def drop_lane(ctx, card):
     out = ctx.state / "logs"
     out.mkdir(parents=True, exist_ok=True)
     patch = out / f"{card}.dropped.patch"
-    host.write(patch, git(lp, "diff", "--binary", base) + "\n")
+    r = git(lp, "diff", "--binary", base, check=False)  # unstripped: a trailing lone-space context line is part of the hunk
+    if r.returncode != 0:  # the patch is the only copy kept before the lane goes
+        refuse("git.failed", f"git diff failed in {lp}: {(r.stderr.strip().splitlines() or ['no output'])[-1]}",
+               "fix the repository state git names, then rerun the same ade command")
+    host.write(patch, r.stdout)
     print(f"lane work saved: {patch}")
     lane.unshare(ctx, lp)
     git(ctx.root, "worktree", "remove", "--force", str(lp))
@@ -134,25 +148,26 @@ def accepts(d, text):
 
 def answer(ctx, d, text):
     """Record the answer to question d; a drop answer also closes its card. Both --answer and --desk come here."""
-    records.append(ctx, "decision", {"id": d["id"], "answer": text, "answered": records.today().isoformat(), **answerer()})
+    records.append(ctx, "decision", {"id": d["id"], "answer": text, "answered": records.today().isoformat(), **(ans := answerer())})
     print(f"{d['id']} answered: {text}")
-    if d.get("rec") == "land" and text.lower().startswith("land") and answerer()["by"] != "person":
+    if d.get("rec") == "land" and decisions.form({"answer": text}) == "land" and ans["by"] != "person":
         own = "ade/install.py" in (d.get("paths") or [])  # the card's own generator rendered protected files
-        if own or ctx.cfg.get("conduct", {}).get("answerer") != "agent":
-            who = answerer()
-            if who["by"] == "unknown":  # no engine marker and no terminal: ADE cannot place the answer, so it never counts as a person's
+        if own or not decisions.agent_answers(ctx):
+            if ans["by"] == "unknown":  # no engine marker and no terminal: ADE cannot place the answer, so it never counts as a person's
                 print(f"this land will not land {d.get('card') or d['id']}: ADE could not tell who answered (no terminal and no "
                       "engine marker); a person answers from their own terminal")
+                if sys.platform == "win32" and os.environ.get("MSYSTEM"):  # mintty gives native Python no tty
+                    print("in Git Bash, answer from PowerShell or Windows Terminal, or prefix the command with winpty")
             else:
                 print(f"an agent's land will not land {d.get('card') or d['id']}: "
-                      + ("a person answers" if own else f"this shell carries {who['engine']}'s session marker, which a `!` command inside it inherits too; "
+                      + ("a person answers" if own else f"this shell carries {ans['engine']}'s session marker, which a `!` command inside it inherits too; "
                          'answer from your own terminal (or set [conduct] answerer = "agent" in ade.toml)'))
     if d.get("card") and "drop" in FORMS.get(d.get("rec"), []) and text.split()[0].lower().strip(".,:;") == "drop":
         drop_lane(ctx, d["card"])
         c = records.merged(ctx, "card").get(d["card"])
         if c and c["status"] not in ("landed", "closed"):  # a vetoed card must not fly again
             records.append(ctx, "card", {"id": c["id"], "status": "closed", "closed_why": f"dropped: answer to {d['id']}",
-                                         "closed_by": answerer()["by"], "retired": True, "closed_at": records.today().isoformat()})
+                                         "closed_by": who(), "retired": True, "closed_at": records.today().isoformat()})
             print(f"{c['id']} closed: dropped: answer to {d['id']}")
 
 
@@ -162,8 +177,7 @@ def review_answer(ctx, d, text):
     if state(d) == "proposal":
         who_ = answerer()["by"]
         if text.strip().lower().rstrip(".") == "stand":
-            agent = ctx.cfg.get("conduct", {}).get("answerer") == "agent"
-            if who_ != "person" and not agent:
+            if who_ != "person" and not decisions.agent_answers(ctx):
                 refuse("decide.incomplete", f"{d['id']} is a proposal; only the person makes a standing ruling stand",
                        f"tell them it waits (`ade decide --desk`); {d['id']} governs nothing until then")
             records.append(ctx, "decision", {"id": d["id"], "proposed": False, "stood": records.today().isoformat(),
@@ -171,7 +185,7 @@ def review_answer(ctx, d, text):
                                              "review": (records.today() + timedelta(days=REVIEW_DAYS)).isoformat()})
             print(f"{d['id']} stands for every card, stood by {'person' if who_ == 'person' else 'agent'}")
         elif head.strip().lower() == "drop" and sep and rest.strip():
-            records.append(ctx, "decision", {"id": d["id"], "retired": records.today().isoformat(), "retired_by": who_, "why": rest.strip()})
+            records.append(ctx, "decision", {"id": d["id"], "retired": records.today().isoformat(), "retired_by": who(), "why": rest.strip()})
             print(f"{d['id']} dropped: {rest.strip()}")
         else:
             refuse("decide.incomplete", f"{d['id']} is a proposal; {text!r} is not an answer it reads: the answers are stand and drop: WHY",
@@ -196,13 +210,31 @@ def desk(ctx):
     if not qs:
         print("no open questions")
     ws = waiting(ctx)
+    piped = None if sys.stdin.isatty() else sys.stdin.read().splitlines()[::-1]
+
+    def ask(prompt):  # piped lines are the answers; a terminal is asked as usual
+        if piped is None:
+            return input(prompt)
+        print(prompt, end="")
+        if not piped:
+            raise EOFError
+        return piped.pop()
+
+    if piped is not None and not piped:  # empty input: list every open item with its answer command and ask nothing
+        for d in qs:
+            show(d)
+            print(f"  answer: ade decide --answer {d['id']} TEXT  (accepts: " + (" | ".join(FORMS[d["rec"]]) if d.get("rec") in FORMS else "any text") + ")")
+        for d in ws:
+            print(line(d))
+            print(f"  answer: ade decide --answer {d['id']} " + ('stand | "drop: WHY"' if state(d) == "proposal" else 'keep | "retire: WHY"'))
+        return
     for d in qs:
         forms = FORMS.get(d.get("rec"))
-        print(line(d))
+        show(d)
         print("accepts: " + (" | ".join(forms) if forms else "any text"))
         while True:
             try:
-                text = input(f"[Enter = {d.get('rec')}, s skips, q stops] ").strip()
+                text = ask(f"[Enter = {d.get('rec')}, s skips, q stops] ").strip()
             except EOFError:
                 return
             if text == "q":
@@ -219,7 +251,7 @@ def desk(ctx):
         print(line(d))
         while True:
             try:
-                text = input("[stand, drop: WHY, s skips, q stops] " if state(d) == "proposal" else "[keep, retire: WHY, s skips, q stops] ").strip()
+                text = ask("[stand, drop: WHY, s skips, q stops] " if state(d) == "proposal" else "[keep, retire: WHY, s skips, q stops] ").strip()
             except EOFError:
                 return
             if text == "q":
@@ -235,7 +267,7 @@ def desk(ctx):
 
 def run(args, cwd):
     ctx = config.load(cwd)
-    if not (args.text or args.path or args.ask or args.answer or args.list or args.desk or args.show or args.retire or args.import_file or args.rulings or args.rec or args.default or args.by):
+    if not (args.text or args.path or args.ask or args.answer or args.note or args.list or args.desk or args.show or args.retire or args.import_file or args.rulings or args.rec or args.default or args.by):
         args.queue = True  # bare `ade decide` shows what waits for an answer
     if args.rulings:
         rulings(ctx)
@@ -259,7 +291,7 @@ def run(args, cwd):
         d = records.merged(ctx, "decision").get(args.show)
         if d is None:
             refuse("decide.incomplete", f"no decision {args.show}", "ade decide --list")
-        print(line(d))
+        show(d)
         if d["text"] not in line(d):
             print(d["text"])
         return 0
@@ -269,13 +301,22 @@ def run(args, cwd):
     if args.list or args.queue:
         rows = queue(ctx) if args.queue else records.merged(ctx, "decision").values()
         for d in rows:
-            print(line(d))
+            show(d)
         if args.queue and not rows:
             print("no open questions")
         if args.queue and rows:
             print(f"answer with: ade decide --answer {rows[0]['id']} \"the answer\"")
         if args.queue and (w := waiting_line(ctx)):
             print(w)
+        return 0
+    if args.note:
+        d = records.merged(ctx, "decision").get(args.note)
+        if d is None or state(d) != "open" or d.get("kind") != "question" or not (args.text or "").strip():
+            refuse("decide.incomplete", f"{args.note} is not an open question, or the note text is missing",
+                   "see open questions with `ade decide --queue`, then: ade decide --note ID \"the note\"")
+        notes = [*(d.get("notes") or []), {"date": records.today().isoformat(), "by": who(), "text": args.text.strip()}]
+        records.append(ctx, "decision", {"id": d["id"], "notes": notes})
+        print(f"{d['id']} noted; still open")
         return 0
     if args.answer:
         d = records.merged(ctx, "decision").get(args.answer)
@@ -298,10 +339,12 @@ def run(args, cwd):
         if not (args.text and args.rec and args.default and args.by):
             refuse("decide.incomplete", "a question needs its text, a recommendation, a default and a deadline",
                    "ade decide --ask \"which?\" --rec A --default A --by 7d [--path GLOB]")
-        try:
-            deadline = when(args.by).isoformat()
-        except OverflowError:
-            refuse("decide.incomplete", f"--by {args.by} is past the largest date", "use a nearer deadline: --by 7d, or a date YYYY-MM-DD")
+        if args.card:
+            c = card(ctx, args.card, theirs=True)
+            if c["status"] in ("landed", "closed"):
+                refuse("card.hold", f"{args.card} is {c['status']}; a question held on it would never reach a card that flies",
+                       "name an open card with `ade card list`, or ask without --card")
+        deadline = when(args.by).isoformat()
         warn_unlinked(args.text, args.card)
         row = records.append(ctx, "decision", {"text": args.text, "paths": args.path, "kind": "question",
                                                "rec": args.rec, "default": args.default,
@@ -325,3 +368,5 @@ def run(args, cwd):
         return 0
     row = records.append(ctx, "decision", {"text": args.text, "paths": args.path, "kind": "ruling", "review": reviewed(args.review), **answerer()}, prefix="d", guard=guard)
     print(f"{row['id']} governs {', '.join(args.path)}")
+    from ade.verbs.card import _warn_paths  # late: card imports this module
+    _warn_paths(ctx, args.path)

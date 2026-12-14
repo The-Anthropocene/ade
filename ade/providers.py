@@ -1,11 +1,10 @@
 # id: ade.providers
 # what: provider adapters (claude, codex, opencode, pi from config argv; fake built in) behind one call
 # cmd: -
-# reads: [providers.<name>] cmd (which engines are on PATH, named in the missing-engine stop), ade.toml [report] seats (a 'config:' line per call), [roles.<role>] system_prompt (a repo-relative file) and subagents, [providers] (default_effort, auto_compact_token_limit and context_window for codex, sandbox = "os" wraps a call in sandbox-exec or bwrap), [roles] (a card's [roles.<role>.profiles.<name>] over its role, picked by the card or [profiles] select), [permissions] allow/deny (deny with the Read and Grep rules of [guards] secrets) and [guards] secrets (claude and codex lanes, and the pass_env check), each provider's scrub_env (an engine with none takes the claude list plus lib/agent MARKERS), pass_env and secrets files (into its own call's environment only), Claude Code's user, project and local settings files (`ade config --seats`)
+# reads: [providers.<name>] cmd (which engines are on PATH, named in the missing-engine stop), ade.toml [report] seats (a 'config:' line per call), [roles.<role>] system_prompt (a repo-relative file) and subagents, [providers] (default_effort, auto_compact_token_limit and context_window for codex), [roles] (a card's [roles.<role>.profiles.<name>] over its role, picked by the card or [profiles] select), [permissions] allow/deny (deny with the Read and Grep rules of [guards] secrets) and [guards] secrets (claude and codex lanes, and the pass_env check), each provider's scrub_env (an engine with none takes the claude list plus lib/agent MARKERS), pass_env and secrets files (into its own call's environment only), Claude Code's user, project and local settings files (`ade config --seats`)
 # writes: lane working tree (via the provider), .ade/records.jsonl (usage rows), .ade/lanes/<card>.log, .settings.json and .<role>.prompt.md (Pi reads its prompt as @file)
 import fnmatch
 import functools
-import glob
 import hashlib
 import json
 import os
@@ -84,10 +83,13 @@ def log_path(ctx, card_id, role=None, name=None):
 
 
 def ade_bin():
-    """{"ADE_BIN": path} of this kit's ade when it has one (PATH's when it is this kit, else bin/ade on POSIX), else {}."""
+    """{"ADE_BIN": path} of this kit's ade when it has one (PATH's when it is this kit, else bin/ade on POSIX, else the launcher when it is one path), else {}."""
     found = shutil.which("ade")
     kit = Path(install.__file__).resolve().parent.parent / "bin" / "ade"
     path = found if found and install._this_kit(found) else str(kit) if os.name != "nt" and os.access(kit, os.X_OK) else ""
+    if not path:  # pip, venv or bundle installs: the running ade's launcher, when it is one quoted path
+        lau = install.launcher()
+        path = lau[1:-1] if lau.count('"') == 2 and lau[0] == lau[-1] == '"' else ""
     return {"ADE_BIN": path} if path else {}
 
 
@@ -101,17 +103,20 @@ def _env(spec, name=None):
 
 # Never passable: a key belongs in secrets (a file, this call only), and CLAUDE_CODE_REMOTE / CLAUDE_CODE_ENTRYPOINT
 # would swap a lane onto the host's plan login. [guards] secrets globs are added to these at load.
-PASS_NEVER = ("ANTHROPIC_API_KEY", "*_KEY", "*_TOKEN", "*_SECRET", "CLAUDE_CODE_REMOTE", "CLAUDE_CODE_ENTRYPOINT")
+KEY_GLOBS = ("*_KEY", "*_TOKEN", "*_SECRET", "*_PAT", "*PASSWORD")
+PASS_NEVER = ("ANTHROPIC_API_KEY", *KEY_GLOBS, "CLAUDE_CODE_REMOTE", "CLAUDE_CODE_ENTRYPOINT")
 
 
 # The one key an engine's lane keeps from the host (unless [providers.<engine>] secrets names it); every other
-# *_KEY, *_TOKEN and *_SECRET host variable is dropped for every engine.
-AUTH_ENV = {"claude": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"), "codex": ("OPENAI_API_KEY", "CODEX_API_KEY"), "opencode": ("OPENROUTER_API_KEY",), "grok": ("XAI_API_KEY", "GROK_CODE_XAI_API_KEY"), "agy": ("GEMINI_API_KEY",)}
+# *_KEY, *_TOKEN, *_SECRET, *_PAT and *PASSWORD host variable is dropped for every engine.
+AUTH_ENV = {"claude": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"), "codex": ("OPENAI_API_KEY", "CODEX_API_KEY"), "opencode": ("OPENROUTER_API_KEY",), "grok": ("XAI_API_KEY", "GROK_CODE_XAI_API_KEY"), "agy": ("GEMINI_API_KEY",), "pi": ("OPENROUTER_API_KEY",)}
 
 
 def _scrubbed(spec, k, name=None):
     """True when a call drops host variable k: a key, token or secret glob (bar the engine's own auth variable), or a scrub_env glob that pass_env does not keep."""
-    if k not in AUTH_ENV.get(name, ()) and any(fnmatch.fnmatchcase(k.upper(), g) for g in PASS_NEVER[1:4]):
+    if k not in AUTH_ENV.get(name, ()) and any(fnmatch.fnmatchcase(k.upper(), g) for g in KEY_GLOBS):
+        return True
+    if any(v == "env:" + k for v in spec.get("secrets", {}).values()):  # an env:NAME source never also passes under its own name
         return True
     return k not in spec.get("pass_env", []) and any(fnmatch.fnmatchcase(k, g) for g in spec.get("scrub_env", _shared_scrub()))
 
@@ -120,7 +125,6 @@ def _scrubbed(spec, k, name=None):
 def _shared_scrub():
     """The scrub list of an engine that names none: the template's claude scrub_env plus every other harness's session markers (lib/agent MARKERS)."""
     from ade.lib import agent
-    import tomllib
     return tomllib.loads(host.read(install.TEMPLATE))["providers"]["claude"]["scrub_env"] + [n for _, ns in agent.MARKERS for n in ns]
 
 
@@ -143,10 +147,22 @@ def check_pass_env(cfg):
 def _secret(var, path):
     # [providers.<name>] secrets maps a variable to a key file outside the repo; the value reaches only this call's
     # environment, never ade's own, a log or a record. The file holds the key alone or one `name=key` line.
+    if path.startswith("env:"):  # env:NAME reads host variable NAME; NAME itself is scrubbed from the lane (_scrubbed)
+        v = os.environ.get(path[4:], "").strip()
+        if not v:
+            refuse("provider.secret", f"no host variable {path[4:]} for {var}", f"export {path[4:]} before ade runs, or point {var} at a key file")
+        return v
     p = Path(path).expanduser()
     if not p.is_file():
         refuse("provider.secret", f"no key file at {p} for {var}", f"put the key in {p}, or drop {var} from secrets")
-    line = host.read(p).strip()
+    cure = f"save the key in {p} as one line of UTF-8"
+    try:
+        lines = [x.strip() for x in p.read_bytes().decode("utf-8-sig").splitlines() if x.strip()]
+    except UnicodeDecodeError:
+        refuse("provider.secret", f"key file {p} for {var} is not UTF-8 text", cure)
+    if len(lines) != 1:
+        refuse("provider.secret", f"key file {p} for {var} holds {len(lines)} non-empty lines, not one", cure)
+    line = lines[0]
     name, eq, rest = line.partition("=")
     # A bare key may end in base64 padding (`...==`), so only a name with a real value after it is a `name=key` line.
     return rest.strip() if eq and name.strip().isidentifier() and rest.strip() and not rest.startswith("=") else line
@@ -163,10 +179,13 @@ def fork_args(ctx, role, name=None, card=None):
 
 def _on_path(ctx, name):
     """The other configured engines whose command is on PATH: what a stop can name as a way on (ADE never switches by itself)."""
-    return [n for n, v in ctx.cfg["providers"].items() if n != name and v.get("cmd") and shutil.which(v["cmd"][0])]
+    hooked = lambda n: all((ctx.root / dst).exists() for src, dst in install.ADAPTERS.items() if src.split("-")[0] == n)  # opencode and Pi run unhooked without their adapter file
+    return [n for n, v in ctx.cfg["providers"].items() if n != name and v.get("cmd") and shutil.which(v["cmd"][0]) and hooked(n)]
 
 
 def _switch(there, card_id):
+    if sys.platform == "win32":  # cmd and PowerShell cannot run `VAR=x cmd`; this is PowerShell, and the variable lasts for that shell
+        return f'$env:ADE_PROVIDER="{there[0]}"; ade loop {card_id} # the variable lasts for that shell'
     return f"ADE_PROVIDER={there[0]} ade loop {card_id}"
 
 
@@ -175,94 +194,24 @@ CAPACITY = ("overloaded_error", "529 overloaded", "selected model is at capacity
 CREDIT = "credit balance is too low"  # claude's synthetic answer (model '<synthetic>', 0 tokens) when the key is out of credit
 
 
-def _glob_regex(glob):
-    """One glob as a regex body: * within a name, ** across directories, ? one char; every other character is escaped."""
-    out, i = "", 0
-    while i < len(glob):
-        if glob.startswith("**", i):
-            out, i = out + ".*", i + 2
-            continue
-        c = glob[i]
-        out += "[^/]*" if c == "*" else "[^/]" if c == "?" else re.escape(c)
-        i += 1
-    return out
-
-
-def _seatbelt_profile(secrets, secret_ok=(), cwd=None):
-    """A macOS seatbelt (SBPL) profile that allows all but reads of every secrets glob. Absolute and ~/ entries are anchored as
-    given (~ expanded); a bare glob matches in any directory. After the denies (the last matching rule wins), each existing file
-    under cwd matching a secret_ok glob is allowed back by literal path."""
-    lines = ["(version 1)", "(allow default)"]
-    for g in secrets:
-        g = os.path.expanduser(g) if g.startswith("~/") else g
-        if '"' in g:  # the #"..." literal is raw: a quote cannot be carried, so it is refused
-            raise ValueError("secrets glob holds a double quote, which a seatbelt regex cannot carry: " + g)
-        rx = "^" + _glob_regex(g) + "$" if g.startswith("/") else "^(.*/)?" + _glob_regex(g) + "$"
-        lines.append('(deny file-read* (regex #"' + rx + '"))')  # raw literal: single backslashes, as Apple's profiles write
-    for f in _secret_ok_files(cwd, list(secret_ok)) if cwd and secret_ok else []:
-        for p in dict.fromkeys([os.path.realpath(f), f]):  # seatbelt matches resolved paths (/tmp is /private/tmp); keep the given one too
-            lines.append('(allow file-read* (literal "' + p.replace("\\", "\\\\").replace('"', '\\"') + '"))')
-    return "\n".join(lines) + "\n"
-
-
-def _bwrap_args(secrets, secret_ok, cwd, main, skip=()):
-    """bwrap argv that hides every existing secrets file from a Linux lane: the whole tree stays bound, each secret is covered by
-    /dev/null read-only, and the list ends with -- for the command. Absolute and ~/ entries are taken as given; bare globs are
-    matched under cwd and under main (the main checkout), not descending into .git, node_modules, .venv or a skip entry (the
-    [lanes] share folders). Files matching secret_ok are left visible."""
-    absolute = lambda gs: [os.path.expanduser(g) for g in gs if g.startswith(("/", "~/"))]
-    roots = list(dict.fromkeys([cwd, main]))
-    pruned = {".git", "node_modules", ".venv"} | {str(x).strip("/") for x in skip}
-    hide = {p for g in absolute(secrets) for p in glob.glob(g) if os.path.isfile(p)}
-    ok = set(p for g in absolute(secret_ok) for p in glob.glob(g))
-    for root in roots:
-        for top, dirs, files in os.walk(root):
-            dirs[:] = [d for d in dirs if d not in pruned and os.path.relpath(os.path.join(top, d), root).replace(os.sep, "/") not in pruned]
-            for n in files:
-                p = os.path.join(top, n)
-                r = os.path.relpath(p, root).replace(os.sep, "/")
-                hit = lambda gs: any(fnmatch.fnmatch(n, g) or fnmatch.fnmatch(r, g) for g in gs if not g.startswith(("/", "~/", guard.TRACKED)))
-                if hit(secrets):
-                    hide.add(p)
-                if hit(secret_ok) or r in guard.tracked(root) and hit([g.removeprefix(guard.TRACKED) for g in secret_ok if g.startswith(guard.TRACKED)]):
-                    ok.add(p)
-    out = ["--dev-bind", "/", "/"]
-    for p in sorted(hide - ok):
-        out += ["--ro-bind", "/dev/null", p]
-    return out + ["--"]
-
-
-def os_guard(ctx, cwd):
-    """The argv prefix that runs a call under the platform read guard (sandbox-exec on macOS, bwrap on Linux when on PATH), or
-    None where there is no guard."""
-    g = ctx.cfg["guards"]
-    if sys.platform == "darwin" and shutil.which("sandbox-exec"):
-        return ["sandbox-exec", "-p", _seatbelt_profile(g["secrets"], g.get("secret_ok", []), str(cwd))]
-    if sys.platform.startswith("linux") and shutil.which("bwrap"):
-        return ["bwrap"] + _bwrap_args(g["secrets"], g.get("secret_ok", []), str(cwd), str(ctx.state.parent),
-                                   ctx.cfg.get("lanes", {}).get("share", []))
-    return None
-
-
 def _git_dirs(cwd):
     """The absolute git dir and common dir of the checkout at cwd (in a worktree both sit outside it), or none outside git."""
     try:
         out = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], cwd=cwd,
-                             capture_output=True, text=True, check=True).stdout
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout
     except (OSError, subprocess.CalledProcessError):
         return []
     return sorted({line.strip() for line in out.splitlines() if line.strip()})
 
 
 def _deny_reads(ctx, cwd):
-    """Codex -c pieces for a profile on :workspace that denies reads of every [guards] secrets glob, wherever the file is
-    named, turns the network on and lets the lane write its git dirs (a worktree's sit outside cwd, so commits need them).
-    codex 0.167 takes only absolute or ~/ paths, and a glob only with "deny", so secret_ok (allow-lists) cannot be expressed
-    here. :danger-full-access cannot be extended, so every lane_mode takes this profile."""
-    roots = sorted({Path(r).as_posix() for r in (cwd, ctx.state.parent)} | {"~"})  # posix so Windows never mixes \ with /**/; ~ covers the home folder; codex 0.167 refuses a root of "/"
-    pats = [p for g in ctx.cfg["guards"]["secrets"]
-            for p in ([g] if g.startswith(("/", "~/")) else [f"{r}/**/{g}" for r in roots])]
-    rules = [f"{json.dumps(d)} = \"write\"" for d in _git_dirs(cwd)] + [f"{json.dumps(g)} = \"deny\"" for g in pats]
+    """Codex -c pieces for a profile on :workspace that turns the network on and lets the lane write its git dirs (a
+    worktree's sit outside cwd, so commits need them) and ADE's state folder (_state_writes, so `ade q run` and `ade decide`
+    work). No filesystem deny globs: they hang, stall and warn per call on the host; ADE's hooks guard secret reads.
+    :danger-full-access cannot be extended, so every lane_mode takes this profile."""
+    rules = [f"{json.dumps(d)} = \"write\"" for d in [*_git_dirs(cwd), *_state_writes(ctx)]]
+    if os.name == "nt":  # a per-user Python install is unreadable to codex's sandbox account, so python and ade would not run
+        rules.append(f"{json.dumps(Path(sys.base_prefix).as_posix())} = \"read\"")
     return ["-c", 'default_permissions="ade"', "-c", 'permissions.ade.extends=":workspace"',
             "-c", "permissions.ade.network.enabled=true", "-c", "permissions.ade.filesystem={" + ", ".join(rules) + "}"]
 
@@ -284,7 +233,7 @@ def _secret_ok_files(cwd, globs):
     # or cache is never walked; outside one, or if git fails, every file but .git's is.
     try:
         ls = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=cwd,
-                            capture_output=True, text=True, check=True).stdout
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout
         paths = [os.path.join(cwd, n) for n in ls.split("\0") if n]
     except (OSError, subprocess.CalledProcessError):
         paths = []
@@ -348,6 +297,23 @@ def _last_error_event(out):
             if isinstance(m, str) and m.strip() and not re.search(r"deny[-_ ]read.*glob|glob.*deny[-_ ]read", m, re.I):  # codex warns per call about unbounded ** deny globs
                 msg = m.strip().splitlines()[-1]
     return msg
+
+
+def _is_429(line):
+    """True when a line holds a JSON error (top level, or under error/data) whose status or statusCode is 429 or RESOURCE_EXHAUSTED."""
+    i = line.find("{")
+    try:
+        obj = json.JSONDecoder().raw_decode(line[i:])[0] if i >= 0 else None
+    except ValueError:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    err = obj.get("error") if isinstance(obj.get("error"), dict) else {}
+    for src in (obj, *(o for o in (err, obj.get("data"), err.get("data")) if isinstance(o, dict))):
+        for k, v in src.items():  # keys compared lowercased: _call hands over lowercased lines, so statusCode arrives as statuscode
+            if str(k).lower() in ("status", "statuscode") and str(v).strip().lower() in ("429", "resource_exhausted"):
+                return True
+    return False
 
 
 def _trim_error(line):
@@ -415,22 +381,24 @@ def argv_for(ctx, role, name, prompt, cwd, card, extra=(), settings=None):
     # A provider with a modes table gets the flag list for this lane_mode (an unlisted mode falls to "default"); without one, the mode string.
     if "modes" in spec:
         mode = spec["modes"].get(mode, spec["modes"].get("default", []))
+    elif name == "grok" and mode in ("default", "acceptEdits", "dontAsk", "plan"):
+        mode = "auto"  # live run (grok 1.0.92): these modes cancel headless edits (stopReason cancelled, rc 0); auto edits
     if "{deny_reads}" in mode:
         mode = [a for m in mode for a in (_deny_reads(ctx, cwd) if m == "{deny_reads}" else [m])]
-    argv = host.substitute([a.replace("{prompt}", prompt).replace("{model}", model) for a in spec["cmd"]], mode=mode)
-    if any("{prompt_file}" in a for a in argv):  # Pi reads the prompt as @file: a Windows .cmd launcher cuts argv at the first newline
+    cmd = [a.replace("{model}", model) for a in spec["cmd"]]  # model and prompt_file first: the prompt text is filled last, so braces in it stay as written
+    if any("{prompt_file}" in a for a in cmd):  # Pi reads the prompt as @file: a Windows .cmd launcher cuts argv at the first newline
         pf = ctx.state / "lanes" / f"{card['id']}.{role}.prompt.md"
         if prompt != "{prompt}":  # seats() lists with the placeholder and writes nothing
             pf.parent.mkdir(parents=True, exist_ok=True)
             host.write(pf, prompt)
-        argv = [a.replace("{prompt_file}", str(pf)) for a in argv]
+        cmd = [a.replace("{prompt_file}", str(pf)) for a in cmd]
+    argv = host.substitute([a.replace("{prompt}", prompt) for a in cmd], mode=mode)
     argv += effort_args(ctx, role, name, card) + compaction_args(ctx, name) + role_cfg(ctx, role, card).get("args", {}).get(name, []) + list(extra)
     if name == "claude":  # added to Claude Code's own prompt, never replacing it; no subagents unless the seat opts in
         sp = system_prompt_file(ctx, role, card)
         argv += ["--append-system-prompt-file", str(sp)] if sp else []
         argv += [] if role_cfg(ctx, role, card).get("subagents") else ["--disallowedTools", "Agent"]
     if name == "codex":  # ADE's hooks as session flags, in a fixed order (install.codex_flags): one accept per machine
-        from ade import install
         argv += install.codex_flags()
     return argv + (["--settings", str(settings)] if spec.get("lane_settings") else [])
 
@@ -497,7 +465,7 @@ def _settings_files(ctx, spec, argv):
 def seats(ctx):
     """`ade config --seats`: per role and engine, what a call is given, spending nothing: the 'config:' line with the
     exact argv, tools, voice and ruling count, env names passed and dropped, and Claude Code's settings files."""
-    rulings = sum(decisions.state(d) == "ruling" for d in records.merged(ctx, "decision").values())
+    rulings = len(decisions.live(ctx))
     card, out = {"id": "<card>", "title": "seats", "paths": []}, []
     for role, r in ctx.cfg["roles"].items():
         for name in [n for n in r["models"] if n in ctx.cfg["providers"]]:
@@ -518,6 +486,8 @@ def seats(ctx):
             out += [f"  conflict: host env sets {k}={shown(ctx, os.environ, k)}; scrub_env drops it" for k in sorted(dropped) if k in BEHAVIOUR]
             if "ANTHROPIC_MODEL" in env and "--model" in argv:
                 out.append(f"  conflict: host env sets ANTHROPIC_MODEL={shown(ctx, env, 'ANTHROPIC_MODEL')}; ADE's --model overrides it")
+            if name == "codex":
+                out.append("  secret reads: codex's sandbox does not deny them; ADE's read and bash hooks do, once codex hooks are trusted")
             if name == "claude":
                 out += _settings_files(ctx, spec, argv)
             if settings:
@@ -533,46 +503,52 @@ def call(ctx, role, prompt, cwd, card, *a, **kw):
     prompt += "".join(f"\n\na question on this card was answered: {d['text']} -> " + (d["answer"] if "answer" in d else f"{d['default']} (the default that applied)") for d in qs)
     out = _call(ctx, role, prompt, cwd, card, *a, **kw)
     for d in qs:
+        head, sep, _ = d.get("answer", "").partition(":")
+        if d.get("rec") == "land" and sep and head.strip().lower() == "rework":  # as land.rework_note reads it
+            continue  # build.run marks it once a build that used it is committed
         records.append(ctx, "decision", {"id": d["id"], "reworked": records.today().isoformat()})
     return out
 
 
-UNHOOKED = {}  # card id -> the engine whose last builder call left no start-hook mark (read by the build stage)
-NAMED = {}  # card id -> True when a role's provider already is that engine (init has written its hooks)
 BACKGROUNDED = {}  # card id -> jobs whose background_wait ended the last builder call
 
 
-def unhooked(card_id):
-    """The build stage's notes about backgrounded jobs and missing hooks from its last builder call."""
+def backgrounded(card_id):
+    """The build stage's note about jobs the last builder call left in the background."""
     bg = BACKGROUNDED.get(card_id)
-    note = f"; opencode moved {bg} to the background; ADE ended the call" if bg else ""
-    name = UNHOOKED.get(card_id)
-    if not name:
-        return note
+    return f"; opencode moved {bg} to the background; ADE ended the call" if bg else ""
+
+
+def hook_gap(ctx, name):
+    """Before a lane's first paid call: the cure text when engine `name`'s hooks are not present and trusted, else None
+    (codex: install.codex_untrusted; opencode, pi: their adapter file; agy: .agents/hooks.json; grok: the folder-trust opt-in)."""
     if name == "codex":
-        fix = "accept codex's one-time hook trust"
-    elif name == "grok":
-        fix = ("grok -p skips every project surface (hooks, skill, AGENTS.md, MCP) in an untrusted folder without asking; "
-               "your own opt-in: `export GROK_FOLDER_TRUST=0` in the shell that runs ade (lanes then load ADE's Claude-format hooks and skill), "
-               'or add "--trust" to [providers.grok] cmd (each lane then adds a row to $GROK_HOME/trusted_folders.toml); ADE itself passes neither')
-    elif name == "agy":
-        fix = ("agy lanes are unhooked until a lane loads .agents/hooks.json (written by `ade init` when a role's provider is agy); "
-               "until then they have no secret-read guard or graph notes")
-    elif name not in ("claude", "opencode", "pi"):  # no adapter: init writes no hook file for an engine ADE does not know
-        return note + (f"; ADE writes no hooks for {name}, so its lanes run without ADE's guards and graph notes; "
-                       "review and tests still run")
-    elif NAMED.get(card_id):  # a role's provider is already that engine: init wrote its hook file, so check that
-        hook_file = {"claude": install.LOCAL, "opencode": ".opencode/plugin/ade.ts", "pi": ".pi/extensions/ade.ts"}.get(name, "its hook file")
-        fix = f"check {name}'s hook settings in {hook_file}, then rerun `ade init`"
-    else:
-        fix = f"set a role's provider to {name} in ade.toml (a models entry or --model alone writes no adapter), then rerun `ade init`"
-    return note + f"; ADE's hooks did not run in that lane ({name} left no start mark): {fix}"
+        miss = install.codex_untrusted(ctx)
+        # 'different' counts only lane-flag keys: a stale entry of the person's own .codex/hooks.json session keys never stops a lane
+        return None if miss is not None and not (miss["lanes"] or any(k.startswith("/<session-flags>/") for k in miss["different"])) else install.codex_trust_cure(miss)
+    if name in ("opencode", "pi"):
+        dst = next(d for s, d in install.ADAPTERS.items() if s.split("-")[0] == name)
+        if (ctx.root / dst).exists():
+            return None
+        return f"{name} runs no ADE guard without {dst}: set a role's provider to {name} in ade.toml (a models entry or --model alone writes no adapter), then rerun `ade init`"
+    if name == "agy":
+        if (ctx.root / install.AGY).exists():
+            return None
+        return "agy lanes run without ADE's guards until a lane loads .agents/hooks.json: set a role's provider to agy in ade.toml, then rerun `ade init`"
+    if name == "grok":
+        if os.environ.get("GROK_FOLDER_TRUST") == "0" or "--trust" in ctx.cfg["providers"].get("grok", {}).get("cmd", []):
+            return None
+        return ("grok -p skips every project surface (hooks, skill, AGENTS.md, MCP) in an untrusted folder without asking; "
+                "your own opt-in: `export GROK_FOLDER_TRUST=0` in the shell that runs ade (lanes then load ADE's Claude-format hooks and skill), "
+                'or add "--trust" to [providers.grok] cmd (each lane then adds a row to $GROK_HOME/trusted_folders.toml); ADE itself passes neither')
+    return None
 
 
 def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
     """Run one provider call in the lane and return its answer text. Every call, the fake included, writes one
     `usage` row from the provider's own report (telemetry.parse), so spend is counted where it happens. `extra`
     is argv appended after the template's (fork_args pieces, with {session} filled by the caller)."""
+    guard.tracked.cache_clear()  # each call sees the lane's tracked files as they are now
     name, started, prof = engine(ctx, role, name, card), time.monotonic(), profile(ctx, card)
     if role == "builder":
         BACKGROUNDED.pop(card["id"], None)
@@ -601,9 +577,6 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
                f"{', '.join(there)} is on PATH: {_switch(there, card['id'])} switches this run; `ade config roles` shows the lasting setting"
                if there else "no engine is on PATH: `ade rehearse` runs the loop without one, or set ADE_PROVIDER=fake")
     argv, stdin = host.which(argv), None
-    if spec.get("sandbox") == "os":
-        guard = os_guard(ctx, cwd)  # no guard here: runs unwrapped, and `ade init` says so
-        argv, sandbox = (guard or []) + argv, ("os" if guard else sandbox)
     # npm installs claude and codex on Windows as .cmd shims, and cmd.exe ends every argument at the first newline
     # (dropping the flags after it too), so there a whole-token prompt goes on stdin, which both engines read when
     # no prompt is given. Platform: a cmd.exe-safe argv from subprocess, or native engine binaries, would delete this.
@@ -702,7 +675,7 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
     if name == "pi":
         _trim_pi_log(log_path(ctx, card["id"]), start)
     _keep_stderr(ctx, card, r.stderr)  # after the read-back: telemetry and the capacity check read stdout alone
-    _untrusted(name, r.stderr)
+    _untrusted(name, r.stderr, argv)
     text, fields = telemetry.parse(r.stdout)
     if bg is not None and role == "builder":
         BACKGROUNDED[card["id"]] = bg
@@ -710,6 +683,10 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
         r.returncode = 1
     _billed_to(spec, name, r.stdout)
     telemetry.note(ctx, "claude", "lane stream", fields.pop("limits", None))
+    if name == "grok":  # grok's own per-session count; a meter row only if it reports one
+        got, limits = telemetry.grok_usage(fields["session"], env, cwd) if fields.get("session") else ({}, None)
+        fields.update(got)
+        telemetry.note(ctx, "grok", "grok usage", limits)
     # A lane given CLAUDE_CODE_PROMPT_CACHE_TTL=1h (pass_env) writes 1-hour cache on purpose, so that is no sign.
     if name == "claude" and "ANTHROPIC_API_KEY" in spec.get("secrets", {}) and fields.get("cache_write_1h", 0) > 0 \
             and env.get("CLAUDE_CODE_PROMPT_CACHE_TTL") != "1h":
@@ -732,8 +709,8 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
         refuse("provider.credit", f"claude: {CREDIT} (the key [providers.claude] secrets names is out of credit)",
                f"top up that key, then ade loop {card['id']}")
     last = answer + (r.stderr or "").strip().lower().splitlines()[-3:]
-    for phrase in CAPACITY:
-        if any(phrase in line for line in last):
+    for phrase in CAPACITY + ("http 429",):
+        if any(phrase in line for line in last) or (phrase == "http 429" and any(_is_429(line) for line in last)):
             reset = next((l.strip() for l in answer if phrase in l and "reset" in l), "")  # the answer's own reset time, when it names one
             refuse("provider.capacity", f"{name} is at capacity ({phrase!r})" + (f": {reset}" if reset else ""), f"wait, then `ade loop {card['id']}`" + (f"; or `{_switch(there, card['id'])}` runs it there now" if (there := _on_path(ctx, name)) else ""))
     if r.returncode:
@@ -747,10 +724,6 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
             step = "`claude auth login`" if name == "claude" else "sign it in again"
             cure = f"{name} is signed out: {step}, then `ade loop {card['id']}`"
         refuse("provider.failed", f"{name} exited {r.returncode}: {_trim_error(tail[0])}", cure)  # trimmed after the cures read the full text
-    if role == "builder":
-        UNHOOKED[card["id"]] = None if mark.exists() else name
-        written = config.merge(tomllib.loads(host.read(config.TEMPLATE)), tomllib.loads(host.read(ctx.root / "ade.toml")))
-        NAMED[card["id"]] = name in install.engines(config.Ctx(ctx.root, written))  # ade.toml as written, not this run's --model
     return text
 
 
@@ -768,6 +741,8 @@ def _billed_to(spec, name, out):
             except ValueError:
                 continue
             if src and src != "none":
+                if src in os.environ and not _scrubbed(spec, src, name):
+                    return  # the loop's billing line already names this host key
                 BILLED.append(src)
                 print(f"claude lanes: Claude Code billed this call to {src}, not your login; check whether claude -p still runs "
                       "on a plan login (https://code.claude.com/docs/en/headless)", file=sys.stderr)
@@ -792,14 +767,16 @@ def _host_key(spec, name, env):
 UNTRUSTED = []  # one untrusted-folder warning per process
 
 
-def _untrusted(name, err):
+def _untrusted(name, err, argv=()):
     # Claude Code ignores the project's allow list in a folder the person has not trusted; trusting stays their step.
     if name != "claude" or UNTRUSTED or "workspace has not been trusted" not in (err or "").lower():
         return
+    if "--settings" in argv:  # Claude Code honours an allow list given by --settings in an untrusted folder
+        return
     UNTRUSTED.append(1)
     print("claude lane: Claude Code says this workspace has not been trusted, so the lane's .claude/settings.json allow list "
-          "was ignored and the builder may be refused Bash; trusting the folder is your step: open Claude Code there once "
-          "and accept the trust prompt", file=sys.stderr)
+          "was ignored and the builder may be refused Bash; lane folders are new for every card, so trusting each is no cure; "
+          "the lasting fix is [providers.claude] lane_settings = true in ade.toml", file=sys.stderr)
 
 
 def _is_update(line):

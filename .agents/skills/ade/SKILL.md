@@ -7,25 +7,25 @@ description: Use for anything about running or configuring ADE (the ade verbs, c
 
 Start with `ade handover --role ROLE`. Verbs:
 
-- `ade budget`: print core lines, hooks, refusal codes and tests against their budgets; fails when a hard row is over (component rows are notes); --refusals counts firings
+- `ade budget`: print core lines against [budgets] (off until core globs are listed), plus hooks, refusal codes and tests in the kit itself; fails when a hard row is over (component rows are notes); --refusals counts firings
   `ade budget [--refusals] [--tests]`
 - `ade card`: add, list, show, hold, close (a landed card only when its PR closed unmerged), snooze, re-path and edit the text of cards; a card needs paths and a done line, and a recurring one opens again every N days
-  `ade card add TITLE --path GLOB --done TEXT [--every DAYS] [--proof CMD] [--hold REASON] [--profile NAME] [--why TEXT] | ade card draft SENTENCE | ade card list [--free] | ade card show ID | ade card hold ID REASON | ade card close ID --why TEXT | ade card snooze ID --until DATE|Nd | ade card paths ID --path GLOB [--path GLOB ...] [--add] | ade card edit ID [--title T] [--done D] [--why W]`
-- `ade cockpit`: the pilot's view: every open card with its state and next command, plus budgets; orca mode opens it in Orca too
-  `ade cockpit [--mode cli|orca|auto] [--follow] [--every SECONDS]`
-- `ade conduct`: walk the board through `ade loop` until no open card is left untried, one card at a time or several whose reach the graph keeps apart; route every stop by ade/route.toml, wake a model only where the route says wake. Pilots: run it as a background task the harness tracks and reports the finish of (Claude Code's background Bash, or the equivalent in Codex, OpenCode and Pi), never a detached `&`, nohup or setsid shell, whose finish wakes nobody, and keep working: the flight band (Claude Code) or the cockpit terminal shows each stage, and the background task's own finish is the one wake; safe because each lane builds in its own worktree and branch, tests run in a detached checkout, and land waits only if the main checkout has uncommitted edits to the very paths the card changes or if the main checkout is not on the trunk branch, so do not edit a flying card's paths and keep the main checkout on trunk
-  `ade conduct [CARD ...] [--lanes N] [--follow [--rounds N]] [--check] [--model ROLE=ENGINE:MODEL] [--effort ROLE=LEVEL] [--json]`
+  `ade card add TITLE --path GLOB --done TEXT [--every DAYS] [--proof CMD] [--hold REASON] [--profile NAME] [--why TEXT] | ade card draft SENTENCE | ade card list [--free] | ade card show ID | ade card hold ID REASON | ade card close ID --why TEXT | ade card snooze ID --until DATE|Nd | ade card paths ID --path GLOB [--path GLOB ...] [--add] | ade card edit ID [--title T] [--done D] [--why W] [--proof CMD ...]`
+- `ade cockpit`: the pilot's view: every open card with its state and next command, plus budgets; orca or herdr mode opens it there too
+  `ade cockpit [--mode cli|orca|herdr|auto] [--follow] [--every SECONDS]`
+- `ade conduct`: walk the board through `ade loop` until no open card is left untried, one card at a time or several whose reach the graph keeps apart; route every stop by ade/route.toml, wake a model only where the route says wake. Pilots: run it as a background task the harness tracks and reports the finish of (Claude Code's background Bash, or the equivalent in any other engine), never a detached `&`, nohup or setsid shell, whose finish wakes nobody, and keep working: the flight band (Claude Code) or the cockpit terminal shows each stage, and the background task's own finish is the one wake; safe because each lane builds in its own worktree and branch, tests run in a detached checkout, and land waits on the main checkout only if it has uncommitted edits to the very paths the card changes or is not on the trunk branch (and on an open question about the card), so do not edit a flying card's paths and keep the main checkout on trunk
+  `ade conduct [CARD ...] [--lanes N] [--follow [--rounds N]] [--check] [--theirs] [--model ROLE=ENGINE:MODEL] [--effort ROLE=LEVEL] [--json]`
 - `ade config`: list ade.toml's sections, or look up every key matching a word with its effective value and template comment
   `ade config [word] [--roles | --seats | --refusals | --probe [--guards]]`
 - `ade decide`: rulings that govern path globs, and questions for a person with a recommendation, a default and a deadline
-  `ade decide --path GLOB TEXT | ade decide --standing TEXT | ade decide --import FILE.jsonl | ade decide --ask TEXT --rec R --default D --by DATE|Nd [--card CARD] | ade decide --answer ID TEXT | ade decide --retire ID --why TEXT [--superseded-by ID] | ade decide --list|--rulings|--queue|--desk|--show ID`
-- `ade digest`: one short summary of a day: cards landed, cards parked with their open question, questions whose default applied; then any rule 7 lines (at most 3)
+  `ade decide --path GLOB TEXT [--review DATE|Nd] | ade decide --standing TEXT [--review DATE|Nd] | ade decide --import FILE.jsonl | ade decide --ask TEXT --rec R --default D --by DATE|Nd [--card CARD] | ade decide --answer ID TEXT | ade decide --note ID TEXT | ade decide --retire ID --why TEXT [--superseded-by ID] | ade decide --list|--rulings|--queue|--desk|--show ID`
+- `ade digest`: one short summary of a day: cards landed (or reverted), cards parked with their open question, questions whose default applied, an evidence line of proofs run and literal pins noted, repeat-refusal lines (at most 3), [land] ask globs an agent waved through five times running, and an idle note when no card has been in flight for 3 hours (--idle HOURS instead prints that idle signal as JSON)
   `ade digest [--day YYYY-MM-DD] [--idle HOURS]`
 - `ade graph`: regenerate the graph file from headers and imports, or with FILE print that file's briefing from a fresh graph; --check fails if the committed one is stale or the route has drifted
-  `ade graph [FILE] [--check] [--route]`
+  `ade graph [FILE] [--check] [--route] [--tracked [--keep GLOB]]`
 - `ade handover`: generate a role's working context from records and graph; prints its token estimate, fails over budget
   `ade handover [--role R]`
-- `ade hook`: Claude Code hook entry: brief (first-edit briefing, protected paths), bash (the guard), read (secret Read/Grep under tracked: secret_ok), grep (graph notes on search output), turn-end (holds), start (handover)
+- `ade hook`: Claude Code hook entry: brief (first-edit briefing, protected paths), bash (the guard), read (secret Read/Grep under tracked: secret_ok), grep (graph notes after a search or a shell call: the files it found or changed), turn-end (holds), start (handover)
   `ade hook brief|bash|read|grep|turn-end|start  (stdin: the hook event's JSON, Claude's or agy's camelCase)`
 - `ade init`: start a new project in an empty folder, or install or refresh ADE in a repo from ade.toml; idempotent, --dry-run prints the diff
   `ade init [--starter python|typescript] [--dry-run] [--yes] [--no-commit]`
@@ -33,8 +33,8 @@ Start with `ade handover --role ROLE`. Verbs:
   `ade land CARD [--catch-up]`
 - `ade link`: make a plain `ade` work in new shells: one small launcher named ade in a per-user folder already on PATH
   `ade link [--dry-run] [--force]`
-- `ade loop`: drive a card through lane, build, review, test, land; journal each stage, stop at the first non-advance. Pilots: run it as a background task the harness tracks and reports the finish of (Claude Code's background Bash, or the equivalent in Codex, OpenCode and Pi), never a detached `&`, nohup or setsid shell, whose finish wakes nobody, and keep working: the flight band (Claude Code) or the cockpit terminal shows each stage, and the background task's own finish is the one wake; safe because the lane builds in its own worktree and branch, tests run in a detached checkout, and land waits only if the main checkout has uncommitted edits to the very paths the card changes or if the main checkout is not on the trunk branch, so do not edit a flying card's paths and keep the main checkout on trunk
-  `ade loop CARD [--model ROLE=ENGINE:MODEL] [--effort ROLE=LEVEL] [--hold-land] [--json]`
+- `ade loop`: drive a card through lane, build, review, test, land; journal each stage, stop at the first non-advance. Pilots: run it the way the `ade conduct` entry says.
+  `ade loop CARD [--model ROLE=ENGINE:MODEL] [--effort ROLE=LEVEL] [--hold-land] [--theirs] [--json]`
 - `ade parts`: list the parts catalogue with each part's state; `set x=off` (or `x=on`) switches one in ade.toml and prints what it costs
   `ade parts [set ID=off|on [--why REASON]]`
 - `ade push`: push trunk, ade-records and checkpoint tags to the remote (under [git] push = "pr", only ade-records and tags, never trunk or its mirrors); fast-forward only, never forced; waits for .ade/land.lock (a landing in progress) first; --dry-run asks the remote without pushing
@@ -94,7 +94,7 @@ Where things belong:
 - Direction, values and what the person reserves go in standing rulings (`ade decide --standing TEXT`), written only when the person asks; from any seat but a person's own terminal it is a proposal, which governs nothing until they answer `stand`.
 - Never answer a question as the person; tell them it waits (`ade decide --desk`).
 - A figure in prose or memory is stale, so rerun the command that owns it before quoting it.
-- On Codex, OpenCode and Pi a `[roles.<role>]` system_prompt file leads the whole prompt (Claude Code appends it), so give the reviewer its own file rather than the builder's brief.
+- On every engine but Claude Code (Claude Code appends it) a `[roles.<role>]` system_prompt file leads the whole prompt, so give the reviewer its own file rather than the builder's brief.
 - Under `[conduct]` answerer = "agent" an agent may also make a standing proposal stand; a seat that leaves stand to the person stays off `ade decide --answer dN stand`.
 - Settings are looked up and explained by `ade config WORD`; do not copy them into prose.
 - A go-ahead an agent relays (chat or a page) is not the person's land; an agent's `ade decide --answer dN land` counts only under `[conduct] answerer = "agent"`, which stays "person" (the default) unless the person sets it, and then an agent's land clears the `[land]` ask paths, except that a card that changes `ade/install.py` waits for a person whatever answerer says (`land.asked`, `own_generator`); otherwise the person answers in their own terminal.
@@ -105,12 +105,21 @@ Where things belong:
 - A card whose done line needs a browser, an idle machine, a person or paths outside the repo is added with `--hold`.
 - A card's `--done` is when it is finished, and the proof: usually a command's output, a page, a figure or a runtime log (a rehearsal line counts); keep a test only for a lasting hazard. `--proof CMD` makes land run the proof itself.
 
+First setup: walk the person through these one at a time, showing each with its command; the person changes ade.toml keys, then reruns `ade init`.
+
+- Engines and models per role: `ade config --roles`.
+- Who answers questions (person or agent): `ade config answerer`.
+- The optional parts: `ade setup` or `ade parts`.
+- The tests command: `ade config command`.
+- Pushing to the remote: `ade config push`.
+
 Good and bad calls:
 
 - Good: `ade card add "t" --path 'src/*.py' --done "..."`. Bad: unquoted `--path src/*.py`; zsh on macOS aborts with 'no matches found' or expands the glob into several args.
 - Answers to land questions: `ade decide --answer dN land` | `ade decide --answer dN 'rework: TEXT'` | `ade decide --answer dN drop`.
 - Answers to retry questions: `ade decide --answer dN retry` | `ade decide --answer dN 'retry: NOTE'` | `ade decide --answer dN drop`.
 - Answers to accept questions: `ade decide --answer dN accept` | `ade decide --answer dN retry` | `ade decide --answer dN 'retry: NOTE'` | `ade decide --answer dN drop`.
+- Answers to hooks questions: `ade decide --answer dN show` | `ade decide --answer dN once` | `ade decide --answer dN always`.
 - Quote a note: an unquoted note is split at its spaces.
 - Good: `ade q run -- CMD`, which keeps long output whole. Bad: piping long output into your context.
 

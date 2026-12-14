@@ -14,13 +14,20 @@ def _module(name):
 
 
 def prepare(root, names):
-    return {_module(n): n for n in names if n.endswith(".py")}
+    mods = {_module(n): n for n in names if n.endswith(".py")}
+    # src layout, also nested (`packages/core/src/acme/x.py` is imported as `acme.x`); keep the full name too.
+    # setdefault: a module already under that name keeps it.
+    for m, f in list(mods.items()):
+        _, sep, rest = ("." + m).partition(".src.")
+        if sep:
+            mods.setdefault(rest, f)
+    return mods
 
 
 def _names(name, text):
     try:
         tree = ast.parse(text)
-    except (SyntaxError, MemoryError, RecursionError):
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
         return []
     pkg = _module(name) if name.endswith("__init__.py") else _module(name).rpartition(".")[0]
     out = []
@@ -55,8 +62,24 @@ def imports(name, text, by_module):
             deps.update(f for m, f in by_module.items() if m.startswith(imp[:-1]) and f != name)
             continue
         # The deepest existing module wins: `from ade import graph` points at ade/graph.py.
-        while imp and imp not in by_module:
-            imp = imp.rpartition(".")[0]
-        if imp and by_module[imp] != name:
-            deps.add(by_module[imp])
+        # A miss at the repo root retries under each ancestor folder of the importing file, nearest first: `backend/app`
+        # imported as `app`, or a script importing its sibling.
+        folders = _module(name).split(".")[:-1]
+        for pre in ["", *[".".join(folders[:i]) for i in range(len(folders), 0, -1)]]:
+            cand = f"{pre}.{imp}" if pre else imp
+            while cand != pre and cand not in by_module:
+                cand = cand.rpartition(".")[0]
+            if cand != pre:
+                if by_module[cand] != name:
+                    deps.add(by_module[cand])
+                break
+    # pytest loads the conftest.py of a test's own and ancestor folders without any import: the edge makes a changed
+    # conftest select its users instead of running alone and collecting nothing.
+    base = name.rpartition("/")[2]
+    if base.startswith("test_") or base.endswith("_test.py"):
+        parts = _module(name).split(".")[:-1]
+        for i in range(len(parts) + 1):
+            c = ".".join([*parts[:i], "conftest"])
+            if c in by_module and by_module[c] != name:
+                deps.add(by_module[c])
     return deps

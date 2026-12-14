@@ -7,9 +7,8 @@ import re
 import tomllib
 
 from ade import budget, config, host, providers
+from ade.install import PROTECTED as END
 from ade.lib import probe
-
-END = "ade.toml is protected: you may run `ade parts set` (and `ade setup`); name any other key to the person, who changes it and reruns `ade init`."
 
 
 def add(p):
@@ -103,8 +102,10 @@ def roles(ctx, mine, text):
     out, pcs = [], ctx.cfg["providers"]
     for name, role in ctx.cfg["roles"].items():
         prov, sec = role["provider"], f"roles.{name}"
-        pc, psec = ctx.cfg["providers"][prov], f"providers.{prov}"
+        pc, psec = pcs.get(prov, {}), f"providers.{prov}"
         rows = [("provider", prov, origin(text, mine, sec, "provider"))]
+        if prov not in pcs:
+            rows.append((f"provider {prov}", f"(no [providers.{prov}] table in ade.toml)", "missing"))
         for eng in role["models"]:  # every engine, so an opposite-engine reviewer's model and effort show too
             tag = f"{eng}{' (active)' if eng == prov else ''}"
             rows.append((f"model {tag}", role["models"][eng], origin(text, mine, sec, "models", eng)))
@@ -119,8 +120,6 @@ def roles(ctx, mine, text):
                 rows.append((f"compaction {tag}", ", ".join(lim) or "unset", "ade.toml" if lim else "inherited from ~/.codex/config.toml"))
         if "lane_settings" in pc:
             rows.append(("guard", f"lane_settings = {pc['lane_settings']}", origin(text, mine, psec, "lane_settings")))
-        elif "sandbox" in pc:
-            rows.append(("guard", f"sandbox = {pc['sandbox']!r}", origin(text, mine, psec, "sandbox")))
         elif "modes" in pc:
             mode = ctx.cfg["permissions"]["lane_mode"]
             rows.append(("guard", f"modes[{mode}] = {pc['modes'].get(mode)}", origin(text, mine, psec, "modes")))
@@ -154,14 +153,14 @@ def run(args, cwd):
     elif not args.word:
         lines = listing(secs, keys)
     else:
-        w = args.word.lower()
+        ws = args.word.lower().split()  # every word must match the section, key or comment
         lines, also = [], []
         for sec, key, doc in keys:
-            if w in f"[{sec}] {key}".lower():
+            if all(w in f"[{sec}] {key}".lower() for w in ws):
                 path = sec.split(".") + [key]
                 where = "set in ade.toml" if walk(mine, path) is not None else "kit default"
                 lines += [f"[{sec}] {key} = {walk(ctx.cfg, path)!r}  ({where})"] + [f"    {c}" for c in doc]
-            elif w in " ".join(doc).lower():
+            elif all(w in f"[{sec}] {key} {' '.join(doc)}".lower() for w in ws):
                 also.append(f"[{sec}] {key}")
         if not lines and not also:
             print("\n".join([f"refused: no ade.toml key matches {args.word!r}; valid forms: a section, key or comment word"] + listing(secs, keys) + ["", END]))

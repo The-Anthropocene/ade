@@ -16,7 +16,7 @@ from typing import NamedTuple, Optional
 
 from ade import host, parts, providers, records
 from ade.config import matches
-from ade.gitx import git
+from ade.gitx import git, msg
 from ade.refuse import Refusal
 from ade.stages import Result, build, cached, lane_path, main, touched, tree
 
@@ -30,6 +30,8 @@ def shell_quote(arg):
 
 def policy(ctx, paths):
     # One light round everywhere; proof-grade paths get their extra care from tests.
+    # The regenerated graph file is derived, never a code change: leave it out; an empty remainder is prose.
+    paths = [p for p in paths if p != ctx.cfg["graph"]["out"]]
     return "none" if all(matches(p, ctx.cfg["rigour"]["no_review"]) for p in paths) else "light"
 
 
@@ -135,7 +137,9 @@ def strays(ctx, c, names):
 
 CONTRACT = ("Approve when the done line is met and the change is fit for its purpose. Refuse only for a real defect or "
             "oversight. A missing test, pin, extra check or polish is advice, never a reason to refuse; a needless new "
-            "test, pin or check is itself a finding; a removal that keeps the card's outcome is a win, not a weakening.")
+            "test, pin or check is itself a finding; a removal that keeps the card's outcome is a win, not a weakening. "
+            "Your own edits follow the same rule: fix what is wrong, and never add a check, branch or pattern for an unlikely "
+            "or disguised input; a doc line, a narrower change or a removal beats a new check.")
 STALE = 55 * 60  # a prompt cache lapses an hour after its last hit, and each fork is a hit, so the clock restarts at the last use; stay clear of the edge
 
 
@@ -198,7 +202,7 @@ def _call(ctx, c, prompt, lp, name=None):
         have = json.loads(host.read(state)) if state.is_file() else {}
         if {k: have.get(k) for k in mine} != mine or time.time() - have.get("used", 0) > STALE:
             sid = str(uuid.uuid4())
-            providers.call(ctx, "reviewer", f"Read {' and '.join(reads)}, then answer READY and nothing else.",
+            providers._call(ctx, "reviewer", f"Read {' and '.join(reads)}, then answer READY and nothing else.",
                            lp, c, fill(new, sid), sid, name)
             have = {**mine, "session": sid, "used": time.time()}
             host.write(state, json.dumps(have) + "\n")
@@ -215,14 +219,21 @@ FILE_CUT = 4_000    # chars of each changed file's own diff kept in a summary
 SUMMARY_CAP = 400_000
 
 
-def summarised(lp, base, diff):
+def big(ctx, c, name):
+    """The size past which the prompt carries a summary: BIG_PROMPT for an engine (not claude or codex) whose cmd puts {prompt} on argv, else BIG_DIFF."""
+    eng = providers.engine(ctx, "reviewer", name, c)
+    cmd = ctx.cfg["providers"].get(eng, {}).get("cmd") or []
+    return providers.BIG_PROMPT if eng not in ("claude", "codex") and any("{prompt}" in str(a) for a in cmd) else BIG_DIFF
+
+
+def summarised(lp, base, diff, limit=BIG_DIFF):
     """`diff` itself when small; else git diff --stat plus each file's diff cut to its first FILE_CUT chars, under SUMMARY_CAP."""
-    if len(diff) <= BIG_DIFF:
+    if len(diff) <= limit:
         return diff
     stat = git(lp, "diff", "--stat", f"{base}...HEAD")
     out = [f"NOTE: the diff was too big to embed, so it is summarised: the stat, then each file's diff cut. Read the rest in the lane "
            f"worktree ({lp}) with `git diff {base}...HEAD -- <path>`.\n", stat]
-    names = [x for x in git(lp, "diff", "--name-only", f"{base}...HEAD").split("\n") if x]
+    names = [x for x in git(lp, "diff", "--name-only", "--no-renames", f"{base}...HEAD").split("\n") if x]
     # Every file keeps an equal share of the cap (less a reserve for the "not shown" line); past the 200-char floor
     # the files that no longer fit are named in one line and their diffs are not run.
     stat = out[1] = stat[:SUMMARY_CAP // 4]
@@ -253,6 +264,21 @@ def record(ctx, c, full):
         **({"fallback": full["fallback"]} if full.get("fallback") else {})})
 
 
+def _entries(lp):
+    """Porcelain entries of the lane as {path: (status, content hash)}, so a later read shows only what changed since an earlier one."""
+    out = {}
+    for x in git(lp, "status", "--porcelain", "--ignore-submodules=untracked", "--untracked-files=all", check=False).stdout.splitlines():
+        path = x[3:].split(" -> ")[-1].strip('"')
+        f = lp / path
+        out[path] = (x[:2], hashlib.sha1(f.read_bytes()).hexdigest() if f.is_file() else "")
+    return out
+
+
+def _new(before, lp):
+    """Paths whose entry is new or changed since `before`."""
+    return [p for p, v in _entries(lp).items() if before.get(p) != v]
+
+
 def run(ctx, c):
     lp = lane_path(ctx, c["id"])
     t = tree(lp)
@@ -272,8 +298,8 @@ def run(ctx, c):
         record(ctx, c, {**row, "tree": t, "result": "approve", "text": ""})
         return Result("advance", "prose only: no review")
     diff = git(lp, "diff", f"{main(ctx)}...HEAD")
-    files = git(lp, "diff", "--name-only", f"{main(ctx)}...HEAD").split("\n")
-    diff = summarised(lp, main(ctx), diff)
+    files = git(lp, "diff", "--name-only", "--no-renames", f"{main(ctx)}...HEAD").split("\n")
+    diff = summarised(lp, main(ctx), diff, big(ctx, c, name))
     odd = [] if ctx.cfg["land"]["strays"] == "off" else strays(ctx, c, [f for f in files if f])
     head = (f"Review card {c['id']} ({c['title']}{'; why: ' + c['why'] if c.get('why') else ''}; done when: {c['done']}). If something is wrong, fix it directly in the lane's "
               f"files (do not commit) and end with a line CHANGED; after editing, answer APPROVE on the first line if the card is now done, "
@@ -282,28 +308,29 @@ def run(ctx, c):
               f"The card's paths are: {', '.join(c['paths'])}. Change only these; anything else that needs changing goes after APPROVE as a note."
               f"{' The lane also changes files outside them, which land will note (judge whether each belongs): ' + ', '.join(odd) + '.' if odd else ''}\n{CONTRACT}{build.project_rules(ctx, 'reviewer', files, c)}")
     prompt = f"{head}\n\n{diff}"
+    before = _entries(lp)
     text = _call(ctx, c, prompt, lp, name)
     # A review cut off after its verdict line (e.g. a bare "not ready for approval:") with no lane edits gets one more call.
-    if not approves(text) and len(text.strip().splitlines()) <= 1 and not git(lp, "status", "--porcelain", check=False).stdout.strip():
+    if not approves(text) and len(text.strip().splitlines()) <= 1 and not _new(before, lp):
         text = _call(ctx, c, prompt, lp, name)
     cure = f"read it with `ade card show {c['id']}`, apply in {lp}, commit, then `ade loop {c['id']}`"
     # A reviewer with tools may edit the lane directly: the same outside-the-card rule as its patch, then commit.
     for rnd in (1, 2):
-        dirty = [x[3:].split(" -> ")[-1].strip('"') for x in
-                 git(lp, "status", "--porcelain", "--untracked-files=all", check=False).stdout.splitlines()]
+        dirty = _new(before, lp)
         if dirty:
             bad = strays(ctx, c, dirty)
             if bad:
                 record(ctx, c, {**row, "tree": t, "result": "changes", "text": text[-4000:]})
                 return Result("needs-judgement", f"the reviewer edited outside the card: {', '.join(bad)}", cure)
-            if (lp / ctx.cfg["graph"]["out"]).is_file():
-                build.regenerate(ctx, lp)
-            git(lp, "add", "-A")
-            git(lp, "commit", "-q", "-m", f"{c['id']}: review edits")
+            written = build.regenerate(ctx, lp, paths=c["paths"]) if (lp / ctx.cfg["graph"]["out"]).is_file() else []
+            git(lp, "add", "-A", "--", *dirty, *written)
+            stop = build.commit(ctx, c, lp, msg(ctx, f"{c['id']}: review edits"))
+            if stop:
+                return stop
             # Edits stay committed, but they approve only when the text answers APPROVE; a patch in the text is ignored.
             if not approves(text) and rnd == 1:
                 # Committed edits that did not approve get one re-review of the new diff with the same prompt.
-                diff = summarised(lp, main(ctx), git(lp, "diff", f"{main(ctx)}...HEAD"))
+                diff = summarised(lp, main(ctx), git(lp, "diff", f"{main(ctx)}...HEAD"), big(ctx, c, name))
                 text = _call(ctx, c, f"{head}\n\n{diff}", lp, name)
                 continue
             if not approves(text):
@@ -371,9 +398,11 @@ def run(ctx, c):
     finally:
         pf.unlink(missing_ok=True)
     if (lp / ctx.cfg["graph"]["out"]).is_file():
-        build.regenerate(ctx, lp)
+        build.regenerate(ctx, lp, paths=c["paths"])
     git(lp, "add", "-A")
-    git(lp, "commit", "-q", "-m", f"{c['id']}: review patch")
+    stop = build.commit(ctx, c, lp, msg(ctx, f"{c['id']}: review patch"))
+    if stop:
+        return stop
     # Applied once and approved as applied; the test stage proves the patched tree, and there is no second round.
     record(ctx, c, {**row, "tree": tree(lp), "result": "approve", "patch": patch[-4000:],
                                    "text": text[-4000:]})

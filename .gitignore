@@ -8,3 +8,4 @@ site/dist/
 site/.wrangler/
 .codex/hooks.json
 .claude/skills/ade-flight-band/
+.agents/hooks.json

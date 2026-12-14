@@ -86,6 +86,15 @@ def _stopped(ctx, card_id, since):
     return any(r["outcome"] != "advance" for r in rows)
 
 
+def _live(ctx, card):
+    # Whether the card's lock names a running holder; a missing, empty or half-written lock names none.
+    try:
+        pid, since = json.loads((ctx.state / "lanes" / f"{card}.lock").read_text() or "null") or (0, None)
+    except (OSError, ValueError):
+        return False
+    return bool(pid) and wait.alive(pid, since)
+
+
 def run(args, cwd):
     ctx = config.load(cwd)
     c = stages.card(ctx, args.card)
@@ -96,7 +105,7 @@ def run(args, cwd):
     rest = b""  # the unfinished last line of what was read
     done = records.merged(ctx, "card")[c["id"]]
     if done["status"] == "landed" and not log.is_file():
-        print(f"{c['id']} landed at {done.get('commit', '')[:10]}; its log is .ade/logs/{c['id']}.log")
+        print(f"{c['id']} landed at {(done.get('commit') or '?')[:10]}; its log is .ade/logs/{c['id']}.log")
         return 0
     if not log.is_file():
         print(f"{c['id']} has no lane log yet; it starts when ade loop {c['id']} or ade conduct flies it", file=sys.stderr)
@@ -117,9 +126,13 @@ def run(args, cwd):
         if end:
             return 0
         if pos and wait.stalled(ctx, c["id"], wait.seconds(f"{ctx.cfg['watch']['stall']}m")):
-            # Silence from a running engine is a reading, not peace.
-            print(f"\nstalled: {c['id']}'s lane log has not grown for {ctx.cfg['watch']['stall']} minutes")
-            return wait.STALLED
+            if _live(ctx, c["id"]):  # silence from a running engine is a reading, not peace
+                print(f"\nstalled: {c['id']}'s lane log has not grown for {ctx.cfg['watch']['stall']} minutes")
+                return wait.STALLED
+            if not args.until_landed:  # nothing runs: report where it last stopped
+                rows = [r for r in records.read(ctx, "journal") if r["card"] == c["id"]]
+                print(f"\n{c['id']} has no live loop; last stop: " + (f"{rows[-1]['stage']} {rows[-1]['outcome']} at {rows[-1]['at']}" if rows else "none yet"))
+                return 0
         try:
             time.sleep(args.poll)
         except KeyboardInterrupt:

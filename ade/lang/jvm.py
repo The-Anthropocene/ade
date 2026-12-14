@@ -17,7 +17,7 @@ def prepare(root, names):
     of = {}  # file -> package
     for n in names:
         try:
-            m = _PACKAGE.search((Path(root) / n).read_text(errors="replace"))
+            m = _PACKAGE.search((Path(root) / n).read_text(encoding="utf-8-sig", errors="replace"))
         except OSError:
             continue
         pkg = m.group(1) if m else ""

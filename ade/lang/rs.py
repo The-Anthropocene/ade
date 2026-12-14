@@ -1,5 +1,5 @@
 # id: ade.lang.rs
-# what: Rust reader: `mod x;` and `use crate/self/super::` paths resolved to the deepest existing module file of the crate (each Cargo.toml is a crate root); files beside src/ import the crate's lib.rs
+# what: Rust reader: `mod x;` and `use crate/self/super::` paths resolved to the deepest existing module file of the crate (each Cargo.toml is a crate root); `other_crate::` paths (Cargo.toml [package] name, dashes as underscores) resolve into that sibling crate; files beside src/ import the crate's lib.rs
 # cmd: -
 # reads: -
 # writes: -
@@ -9,6 +9,8 @@ import re
 EXTS = (".rs",)
 _MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", re.M)
 _USE = re.compile(r"\buse\s+([^;]+);")
+_PKG = re.compile(r"^\[package\][^\[]*?^\s*name\s*=\s*[\"']([^\"']+)[\"']", re.M | re.S)
+_PATH = re.compile(r"(?<![\w:])([A-Za-z_]\w*)(?:::\w+)+")
 _ROOTS = ("mod.rs", "lib.rs", "main.rs")
 
 
@@ -32,7 +34,7 @@ def _module(name, crate):
 
 
 def prepare(root, names):
-    crates = sorted(n[: -len("Cargo.toml")].rstrip("/") for n in names if n.split("/")[-1] == "Cargo.toml")
+    crates = []
     for n in names:  # graph.build passes only .rs names: find each one's nearest Cargo.toml on disk
         d = n.rpartition("/")[0]
         while n.endswith(".rs") and d not in crates:
@@ -50,7 +52,16 @@ def prepare(root, names):
             m = _module(n, c) if c is not None else None
             if m is not None:
                 mods[(c, m)] = n
-    return {"names": set(names), "crates": crates, "mods": mods}
+    pkgs = {}  # [package] name (dashes as underscores) -> crate dir, read from disk
+    for c in crates:
+        try:
+            with open(os.path.join(root, c, "Cargo.toml"), encoding="utf-8") as f:
+                m = _PKG.search(f.read())
+        except OSError:
+            continue
+        if m:
+            pkgs[m.group(1).replace("-", "_")] = c
+    return {"names": set(names), "crates": crates, "mods": mods, "pkgs": pkgs}
 
 
 def _expand(s):
@@ -97,22 +108,27 @@ def imports(name, text, state):
             if cand in names:
                 deps.add(cand)
                 break
-    for stmt in _USE.findall(text):
-        for path in _expand(stmt):
-            segs = path.split("::")
-            if segs[0] == "crate":
-                cur, rest = (), segs[1:]
-            elif segs[0] in ("self", "super"):
-                cur, rest = own, segs
-                while rest and rest[0] in ("self", "super"):
-                    if rest[0] == "super":
-                        cur = cur[:-1]
-                    rest = rest[1:]
-            else:
-                continue
-            for i in range(len(rest), -1, -1):
-                f = mods.get((crate, cur + tuple(rest[:i])))
-                if f:
-                    deps.add(f)
-                    break
+    pkgs = state["pkgs"]
+    paths = [p for stmt in _USE.findall(text) for p in _expand(stmt)]
+    paths += [m.group(0) for m in _PATH.finditer(text) if m.group(1) in pkgs]  # `other_crate::x::f()` in code
+    for path in paths:
+        segs = path.split("::")
+        target = crate
+        if segs[0] in pkgs and pkgs[segs[0]] != crate:
+            target, cur, rest = pkgs[segs[0]], (), segs[1:]
+        elif segs[0] == "crate":
+            cur, rest = (), segs[1:]
+        elif segs[0] in ("self", "super"):
+            cur, rest = own, segs
+            while rest and rest[0] in ("self", "super"):
+                if rest[0] == "super":
+                    cur = cur[:-1]
+                rest = rest[1:]
+        else:
+            continue
+        for i in range(len(rest), -1, -1):
+            f = mods.get((target, cur + tuple(rest[:i])))
+            if f:
+                deps.add(f)
+                break
     return deps - {name}

@@ -1,9 +1,11 @@
 # id: ade.verbs.card
 # what: add, list, show, hold, close (a landed card only when its PR closed unmerged), snooze, re-path and edit the text of cards; a card needs paths and a done line, and a recurring one opens again every N days
-# cmd: ade card add TITLE --path GLOB --done TEXT [--every DAYS] [--proof CMD] [--hold REASON] [--profile NAME] [--why TEXT] | ade card draft SENTENCE | ade card list [--free] | ade card show ID | ade card hold ID REASON | ade card close ID --why TEXT | ade card snooze ID --until DATE|Nd | ade card paths ID --path GLOB [--path GLOB ...] [--add] | ade card edit ID [--title T] [--done D] [--why W]
+# cmd: ade card add TITLE --path GLOB --done TEXT [--every DAYS] [--proof CMD] [--hold REASON] [--profile NAME] [--why TEXT] | ade card draft SENTENCE | ade card list [--free] | ade card show ID | ade card hold ID REASON | ade card close ID --why TEXT | ade card snooze ID --until DATE|Nd | ade card paths ID --path GLOB [--path GLOB ...] [--add] | ade card edit ID [--title T] [--done D] [--why W] [--proof CMD ...]
 # reads: .ade/records.jsonl, ade.toml [roles.<role>.profiles] (the names --profile may take)
 # writes: .ade/records.jsonl (card rows; a held card also gets its park question)
+import difflib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -15,7 +17,7 @@ from ade.decisions import when, who
 from ade.gitx import git
 from ade.refuse import refuse
 from ade.verbs import conduct
-from ade.verbs import decide
+from ade.verbs import decide, handover
 
 DONE_HELP = ("when it is finished, and the proof: usually a command's output, a page, a figure or a runtime log "
              "(a rehearsal line counts); keep a test only for a lasting hazard")
@@ -73,29 +75,55 @@ def add(p):
     pa.add_argument("id")
     pa.add_argument("--path", action="append", required=True, help="path or glob the card touches (repeatable)")
     pa.add_argument("--add", action="store_true", help="join the given paths to the card's existing ones instead of replacing them")
-    e = sub.add_parser("edit", help="change an open card's title, done line or why; paths and status stay")
+    e = sub.add_parser("edit", help="change an open card's title, done line, why or proofs; paths and status stay")
     e.add_argument("id")
     e.add_argument("--title")
     e.add_argument("--done", help=DONE_HELP)
     e.add_argument("--why", help="the need, the choice made and what was turned down")
+    e.add_argument("--proof", action="append", metavar="CMD", help="replace the card's proofs with these commands (repeatable)")
     z = sub.add_parser("snooze", help="rest a recurring card until a date; it opens again by itself then")
     z.add_argument("id")
     z.add_argument("--until", required=True, help="YYYY-MM-DD, or Nd")
 
 
 def _sync(ctx):
+    if os.environ.get("ADE_ROLE"):  # a lane's git dirs may be unwritable; the records ref is reconciled outside it
+        return
     # fetch only moves the remote-tracking ref; fold its tip into the local ade-records so the next id is not one the remote holds
     records.fetch(ctx)
     name = ctx.cfg.get("git", {}).get("remote", "origin")
     tip = git(ctx.root, "rev-parse", "-q", "--verify", f"refs/remotes/{name}/{records.BRANCH}", check=False).stdout.strip()
     if tip:
-        records.reconcile(ctx, tip)
+        from ade.stages import lane  # here, not at the top: keeps the import order push.py uses
+        for old, new in records.reconcile(ctx, tip).items():
+            lane.rename(ctx, old, new)
+            ctx.renumbered[old] = new
+
+
+BIG_REPO = 300  # files; past this the draft prompt lists folders and sentence-matching files only
+
+
+def _listing(gfiles, sentence):
+    """Every file with its `what`; on a big repo, folders with counts plus up to 60 files sharing a word with the sentence."""
+    what = lambda n: f"{n}: {(gfiles[n]['header'] or {}).get('what', '')[:200]}"
+    if len(gfiles) <= BIG_REPO:
+        return "\n".join(what(n) for n in sorted(gfiles))
+    words = {w for w in re.findall(r"[a-z0-9]{4,}", sentence.lower())}
+    folders = {}
+    for n in gfiles:
+        d = "/".join(n.split("/")[:-1][:2]) or "."
+        folders[d] = folders.get(d, 0) + 1
+    top = sorted(folders.items(), key=lambda kv: (-kv[1], kv[0]))[:120]
+    hit = lambda n: len(words & set(re.findall(r"[a-z0-9]{4,}", (n + " " + (gfiles[n]["header"] or {}).get("what", "")).lower())))
+    near = sorted((n for n in gfiles if hit(n)), key=lambda n: (-hit(n), n))[:60]
+    return ("Folders (file counts):\n" + "\n".join(f"{d}/ ({c})" for d, c in sorted(top))
+            + "\n\nFiles sharing a word with the sentence:\n" + "\n".join(what(n) for n in near))
 
 
 def draft(ctx, sentence):
     _sync(ctx)
     g = graph.load(ctx.root, ctx.cfg) or {"files": {}}
-    files = "\n".join(f"{n}: {(f['header'] or {}).get('what', '')}" for n, f in sorted(g["files"].items()))
+    files = _listing(g["files"], sentence)
     t = ctx.cfg["tests"]
     runs = ", ".join(f"`{c}`" for c in [*t["always"], t["command"]] if c)
     prompt = (f"Draft one board card for this sentence: {sentence}\n\nThe repo's files, with what each is for:\n{files}\n\n"
@@ -114,12 +142,13 @@ def draft(ctx, sentence):
         if not inside or not any(config.matches(n, [path]) for n in g["files"]) \
                 and not (ctx.root / path.split("*")[0].rpartition("/")[0]).is_dir():
             refuse("card.draft", f"the pilot named {path}, which is not in the graph and has no folder", cure)
+    _warn_proofs(got["PROOF"])
     row = records.append(ctx, "card", {"title": got["TITLE"][0], "paths": got["PATH"], "done": got["DONE"][0],
                                        "status": "open", "probed_at": stages.probe(ctx), "drafted": sentence}
                          | ({"proofs": got["PROOF"]} if got["PROOF"] else {}), prefix="c")
     # Next-morning rule: a draft made at or after midday counts its veto window from tomorrow,
     # so an evening draft with accept = 0 gets about a day, not minutes. Drafts only; decide's deadlines stay.
-    now = datetime.now(timezone.utc)
+    now = datetime.now().astimezone()
     base = now.date() + timedelta(days=1 if now.hour >= 12 else 0)
     deadline = (base + timedelta(days=int(ctx.cfg.get("cards", {}).get("accept", 0)))).isoformat()
     ask = records.append(ctx, "decision", {"text": f"{row['id']} drafted from: {sentence}", "paths": [], "kind": "question",
@@ -130,6 +159,11 @@ def draft(ctx, sentence):
           f"accept now: ade decide --answer {ask['id']} accept\nveto: ade decide --answer {ask['id']} drop"
           f" (by {deadline}; it is accepted after that)\n"
           f"redraft: ade decide --answer {ask['id']} \"retry: NOTE\"")
+
+
+def _frozen(c):
+    """Landed or closed and not a resting recurring card (every, a due date, not retired): its text and paths stay as they are."""
+    return c["status"] in ("landed", "closed") and not (c.get("every") and c.get("due") and not c.get("retired"))
 
 
 def _state(c):
@@ -157,23 +191,54 @@ def _warn_paths(ctx, paths):
     tracked = git(ctx.root, "ls-files").splitlines()
     for path in paths:
         if not any(config.matches(f, [path]) for f in tracked) and not any(f.startswith(path.rstrip("/") + "/") for f in tracked):
+            near = [] if re.search(r"[*?\[]", path) else difflib.get_close_matches(path, tracked, n=1, cutoff=0.8)
+            hint = f"; did you mean {near[0]}? (ade card paths ID --path ...)" if near else ""
             print(f"warning: {path} matches no tracked file yet; until it exists, conduct keeps this card apart from any lane in "
-                  f"{(path.split('*')[0].rpartition('/')[0] + '/').lstrip('/') or 'the whole repo'}", file=sys.stderr)
+                  f"{(path.split('*')[0].rpartition('/')[0] + '/').lstrip('/') or 'the whole repo'}{hint}", file=sys.stderr)
+
+
+def _warn_proofs(proofs):
+    for p in proofs:
+        if re.search(r"[|;<>&]|^\s*cd\s", re.sub(r"\"[^\"]*\"|'[^']*'", "", p)):  # quoted, it is a plain argument
+            print(f"warning: proof {p!r} holds shell syntax; land runs proofs as plain commands with no shell, so it would fail "
+                  "(rc 127). Use a shell-free form: npm --prefix DIR test, python -m unittest discover -s DIR -t DIR, or a script file",
+                  file=sys.stderr)
 
 
 def _hold(ctx, c, reason):
     if (open_q := next((d for d in decisions.queue(ctx) if d.get("card") == c["id"]), None)):
-        print(f"{c['id']}  already held; release: ade decide --answer {open_q['id']} retry")
+        print(f"{c['id']}  already held; release: {decisions.release(open_q)}")
         return
     held = records.append(ctx, "decision", {"text": f"{c['id']} held: {reason}", "paths": c["paths"],
                                             "kind": "question", "rec": "retry", "card": c["id"]}, prefix="d")
-    print(f"{c['id']}  held; release: ade decide --answer {held['id']} retry")
+    print(f"{c['id']}  held; release: {decisions.release(held)}")
+
+
+def _from_root(ctx, cwd, path):
+    """A literal path matching no tracked file is read from cwd and stored relative to the root; outside the repo is refused."""
+    if re.search(r"[*?\[]", path):
+        return path
+    tracked = git(ctx.root, "ls-files").splitlines()
+    if path in tracked:
+        return path
+    if any(f.startswith(path.rstrip("/") + "/") for f in tracked):
+        return path.rstrip("/") + "/*"  # a folder covers the files under it
+    full = os.path.normpath(os.path.join(os.path.abspath(cwd), path))
+    root = os.path.normpath(git(cwd, "rev-parse", "--show-toplevel").strip())  # a lane's own tree, not the main one
+    if full != root and not full.startswith(root + os.sep):
+        refuse("card.path", f"{path} is outside the repo", "give a path inside the repo")
+    return os.path.relpath(full, root).replace(os.sep, "/")
 
 
 def run(args, cwd):
     ctx = config.load(cwd)
     if args.action in ("add", "paths"):  # ./src/x.py and .\src\x.py are stored as src/x.py
+        given = args.path
         args.path = [re.sub(r"^(\./)+", "", p.replace("\\", "/")) or p for p in args.path]
+        args.path = [p.rstrip("/") + "/*" if p.endswith("/") and p.strip("/") else p for p in args.path]
+        args.path = [_from_root(ctx, cwd, p) for p in args.path]
+        if args.action == "add" and any(p.endswith("/*") and not g.endswith("/*") for p, g in zip(args.path, given)):
+            print(f"stored paths: {', '.join(args.path)}")
     if args.action == "draft":
         return draft(ctx, args.sentence)
     if args.action == "add":
@@ -183,6 +248,7 @@ def run(args, cwd):
                    f"use one of: {', '.join(names)}" if names else "define [roles.<role>.profiles.<name>] in ade.toml first")
         _sync(ctx)
         _warn_paths(ctx, args.path)
+        _warn_proofs(args.proof or [])
         same = next((c for c in records.merged(ctx, "card").values()
                      if c.get("status") == "open" and c.get("title", "").strip().lower() == args.title.strip().lower()), None)
         if same:
@@ -199,7 +265,7 @@ def run(args, cwd):
             print(f"{row['id']}  next: ade loop {row['id']}")
         g = graph.load(ctx.root, ctx.cfg) or {"files": {}}
         for path in args.path:
-            moved = [y for y, _ in graph.comoves(g, path)]
+            moved = [y for y, _ in graph.comoves(g, path, ctx.root)]
             if moved:
                 print(f"co-moves: {path} -> {', '.join(moved)}")
             hit = next((g for g in ctx.cfg["protected"]["paths"] if config.matches(path, [g]) or config.matches(g, [path])), None)
@@ -225,7 +291,7 @@ def run(args, cwd):
         print(f"{c['id']} closed: {args.why}")
     elif args.action == "paths":
         c = stages.card(ctx, args.id, theirs=True)
-        if c["status"] in ("landed", "closed"):
+        if _frozen(c):
             refuse("card.close", f"{c['id']} is {c['status']}, so its paths are not replaced", f"ade card show {c['id']}")
         _warn_paths(ctx, args.path)
         paths = list(dict.fromkeys([*c["paths"], *args.path] if args.add else args.path))
@@ -234,15 +300,17 @@ def run(args, cwd):
     elif args.action == "edit":
         c = stages.card(ctx, args.id, theirs=True)
         new = {k: v for k in ("title", "done", "why") if (v := getattr(args, k)) is not None}
-        if c["status"] in ("landed", "closed") or not new:
-            refuse("card.close", f"{c['id']} is {c['status']}, so its text is not edited" if c["status"] in ("landed", "closed")
-                   else "no --title, --done or --why was given",
-                   f"ade card show {c['id']}" if c["status"] in ("landed", "closed")
-                   else f"ade card edit {c['id']} --title TEXT, --done TEXT or --why TEXT")
+        new |= {"proofs": args.proof} if args.proof else {}
+        if _frozen(c) or not new:
+            refuse("card.close", f"{c['id']} is {c['status']}, so its text is not edited" if _frozen(c)
+                   else "no --title, --done, --why or --proof was given",
+                   f"ade card show {c['id']}" if _frozen(c)
+                   else f"ade card edit {c['id']} --title TEXT, --done TEXT, --why TEXT or --proof CMD")
+        _warn_proofs(args.proof or [])
         records.append(ctx, "card", {"id": c["id"], **new})
         print(f"{c['id']} edited: {', '.join(new)}")
     elif args.action == "snooze":
-        c, until = stages.card(ctx, args.id, theirs=True), when(args.until)
+        c, until = stages.card(ctx, args.id, theirs=True), when(args.until, "--until")
         if not c.get("every") or until <= records.today():
             refuse("card.snooze", f"{args.id} is not a recurring card, or {until} is not after today",
                    "a one-off card is held (ade card add --hold) or closed (ade card close <id> --why ...)")
@@ -253,7 +321,7 @@ def run(args, cwd):
         if args.free:
             cards = conduct.free(ctx, [c for c in cards if not conduct.waiting(ctx, c)], conduct.flying(ctx))  # as conduct does: a held card reserves no reach
         for c in cards:
-            drifted = c["status"] != "landed" and stages.drift(ctx, c)
+            drifted = c["status"] == "open" and stages.drift(ctx, c)
             rest = f"  (every {c['every']}d, due {c['due']})" if c.get("every") and c.get("due") else ""
             print(f"{c['id']:<5} {shown(ctx, c):<7} {c['title']}  [{', '.join(c['paths'])}]{'  (moved)' if drifted else ''}{rest}")
     else:
@@ -264,15 +332,19 @@ def run(args, cwd):
         print(f"{c['id']} {_state(c)}: {c['title']}\n" + (f"why: {c['why']}\n" if c.get("why") else "") + f"paths: {', '.join(c['paths'])}\ndone: {c['done']}")
         if c.get("every"):
             print(f"every {c['every']} days; " + (f"due {c['due']}" if c.get("due") else "open until it first lands"))
-        if c["status"] != "landed" and stages.moved(ctx, c):
+        if c["status"] == "open" and stages.moved(ctx, c):
             print(stages.moved(ctx, c))
         outs = [r for r in records.read(ctx, "outcome") if r["card"] == c["id"]]
         out = outs[-1] if outs else {}
         for p in out.get("proofs", []):
             print(f"proof: {p['cmd']}  rc {p['rc']}  out {p['out_sha256'][:12]}")
         if not out:
+            why = c.get("closed_why") if c["status"] == "closed" else None
+            if why:
+                print(f"closed: {why}")
+            met = "; proofs passed:" in (why or "")
             for cmd in c.get("proofs", []):
-                print(f"proof (not run yet): {cmd}")
+                print(f"proof (passed at base, closed as met): {cmd}" if met else f"proof (not run yet): {cmd}")
         for f, n in out.get("pins", {}).items():
             print(f"pins noted: {f} +{n}")
         for rtype in ("journal", "review", "test"):
@@ -289,6 +361,8 @@ def run(args, cwd):
         for r in records.read(ctx, "journal"):  # the stops conduct retried on the way, one row each
             if (r["card"], r.get("stage"), r.get("outcome")) == (c["id"], "conduct", "retried"):
                 print(f"retried {r['at'][:10]}: {r['note']}")
+        if note := handover.prior_work(ctx, c, records.read(ctx, "journal")):
+            print(note)
         nxt = _next(ctx, c)
         if nxt:
             print(nxt)

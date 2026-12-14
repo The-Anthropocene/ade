@@ -2,18 +2,21 @@
 # what: start a new project in an empty folder, or install or refresh ADE in a repo from ade.toml; idempotent, --dry-run prints the diff
 # cmd: ade init [--starter python|typescript] [--dry-run] [--yes] [--no-commit]
 # reads: ade.toml, existing generated files
-# writes: git repo and starter files (new project), ade.toml (once), .gitignore, .gitattributes, .claude/, .codex/hooks.json, .agents/hooks.json, .opencode/plugin/ade.ts, .pi/extensions/ade.ts, AGENTS.md, graph.json, .ade/kit.json, .ade/template.toml, .ade/news.md
+# writes: git repo and starter files (new project), ade.toml (once), .gitignore, .gitattributes, .claude/, .codex/hooks.json, .agents/hooks.json, .opencode/plugin/ade.ts, .pi/extensions/ade.ts, AGENTS.md (or the file it links to), graph.json, .ade/kit.json, .ade/template.toml, .ade/news.md
 import difflib
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
 
-from ade import config, firstrun, guard, host, install, providers, push, records, stages, starters, survey
-from ade.gitx import git
+from ade import config, firstrun, guard, host, install, parts, providers, push, records, stages, starters, survey
+from ade.gitx import git, msg
 from ade.refuse import refuse
-from ade.verbs import setup
+from ade.verbs import loop, setup
 
 
 def add(p):
@@ -24,6 +27,25 @@ def add(p):
     p.add_argument("--no-commit", action="store_true", help="in an existing repo, leave the written files uncommitted")
 
 
+NOTES_KEEP = 1 << 20  # bytes of the grep-notes log init keeps
+
+
+def _trim_notes(log):
+    """Keep the last ~1 MB of the grep-notes log, from a whole line, via a temp file and os.replace."""
+    try:
+        if log.stat().st_size <= NOTES_KEEP:
+            return
+        with log.open("rb") as f:
+            f.seek(-NOTES_KEEP, 2)
+            tail = f.read()
+        tail = tail[tail.find(b"\n") + 1:]
+        tmp = log.with_name(log.name + ".tmp")
+        tmp.write_bytes(tail)
+        os.replace(tmp, log)
+    except OSError:
+        pass
+
+
 def _pick(args, folder):
     # A first ade.toml opens in the setup picker, only when a person is at the terminal.
     if not args.yes and sys.stdin.isatty() and sys.stdout.isatty():
@@ -31,8 +53,11 @@ def _pick(args, folder):
     return config.load_at(folder)
 
 
+_JUNK = {".git", ".ds_store", "thumbs.db", "desktop.ini"}  # OS litter, not project files
+
+
 def _empty(folder):
-    return not any(p.name != ".git" for p in folder.iterdir())
+    return not any(p.name.lower() not in _JUNK for p in folder.iterdir())
 
 
 def _write(root, plan, dry_run, seen=()):
@@ -42,7 +67,17 @@ def _write(root, plan, dry_run, seen=()):
         old = host.read(p) if p.is_file() else ""
         if old == (new or "") and (new is not None or not p.is_file()):
             continue
+        if p.is_symlink() and new is not None:  # a linked AGENTS.md or CLAUDE.md: the write lands in the target, so name and commit that
+            try:
+                rel = p.resolve().relative_to(Path(root).resolve()).as_posix()
+            except ValueError:
+                refuse("init.refused", f"{rel} is a link to a file outside the repo, so init will not write through it",
+                       f"replace {rel} with a real file or a link inside the repo, then rerun; nothing was changed")
         changed.append(rel)
+        raw = p.read_bytes() if p.is_file() and new is not None else b""
+        bom = raw.startswith(b"\xef\xbb\xbf")
+        if bom or b"\r\n" in raw:  # host.write writes LF and no BOM, so the rewrite changes every line ending
+            print(f"{'would rewrite' if dry_run else 'rewriting'} {rel} with LF line endings" + (" and no BOM" if bom else ""))
         if dry_run and new and not p.is_file():
             print(f"new  {rel}  {len((new).splitlines())} lines")
         elif dry_run:
@@ -62,12 +97,42 @@ def _write(root, plan, dry_run, seen=()):
     return changed
 
 
-def _install(root, ctx, dry_run, seen=()):
-    # The graph is built from disk, so on a first install it misses the files this same plan writes (the opencode
-    # and Pi adapters): a second pass, once they exist, brings it level and leaves every other file as written.
-    plan = install.plan(ctx)
+def _dirty(root, plan):
+    # A file init would rewrite and then commit by path must not carry the person's uncommitted edits into that commit.
+    local = {install.LOCAL, install.CODEX, install.AGY}  # per-machine: never committed
+    rels = [r for r, new in plan if r not in local and (root / r).is_file() and host.read(root / r) != (new or "")]
+    if not rels:
+        return []
+    out = git(root, "status", "--porcelain", "-z", "--untracked-files=all", "--", *rels, check=False).stdout.split("\0")
+    new = dict(plan)
+    # a file whose new content equals its committed one (a re-init after uninstall) commits none of the edits
+    return [r for r in (e[3:] for e in out if len(e) > 3)
+            if (new.get(r) or "") != git(root, "show", f"HEAD:{r}", check=False).stdout]
+
+
+def _install(root, ctx, dry_run, seen=(), first="", commit=False):
+    # The graph is built from disk, so on a real run its entry is rendered last, once the other files are written.
+    sl = ctx.root / install.LOCAL
+    local = install.read_json(host.read(sl), install.LOCAL) if sl.is_file() else {}
+    if "statusLine" in local and not install._ours(local["statusLine"].get("command", "")):
+        print("kept your own status line in .claude/settings.local.json")
+    plan = install.plan(ctx, first, with_graph=dry_run)
+    gout = ctx.cfg["graph"]["out"]
+    gp = ctx.root / gout
+    own = gp.is_file() and '"generated_by": "ade graph"' not in host.read(gp)
+    if own:  # a graph file ade did not write is the person's: leave it and say how to cure
+        print(f"kept your own {gout}: ade did not write it, so init leaves it alone; "
+              "set [graph] out in ade.toml to another name to have ADE keep its graph there")
+        plan = [(r, n) for r, n in plan if r != gout]
+    if commit and (dirty := _dirty(root, plan)):
+        refuse("init.refused", f"{', '.join(dirty)} has uncommitted changes, and ade init would commit its own edits to it together with yours",
+               "commit or stash those changes and rerun `ade init`, or run `ade init --no-commit` to leave the files uncommitted")
     changed = _write(root, plan, dry_run, seen)
-    return changed + ([] if dry_run else [r for r in _write(root, install.plan(ctx), False, (*seen, *changed)) if r not in changed]), [r for r, new in plan if new is not None]
+    if not dry_run and not own and gout not in parts.files_off(ctx.cfg):
+        last = install.graph_entry(ctx, [r for r, _ in plan])
+        changed += [r for r in _write(root, [last], False, (*seen, *changed)) if r not in changed]
+        plan = plan + [last]
+    return changed, [r for r, new in plan if new is not None]
 
 
 def _identity(folder):
@@ -76,6 +141,21 @@ def _identity(folder):
         if git(folder, "var", f"GIT_{who}_IDENT", check=False).returncode != 0:
             refuse("init.refused", "git has no user name or email, so the first commit would fail after the files were written",
                    'run `git config --global user.name "Your Name"` and `git config --global user.email "you@example.com"`, then `ade init`')
+
+
+def _node_note(starter):
+    """One line when the typescript starter's tests cannot run: Node missing or older than 22.6."""
+    if starter != "typescript":
+        return None
+    need = "the typescript starter runs tests with node --experimental-strip-types, which needs Node 22.6 or newer"
+    try:
+        out = subprocess.run(["node", "--version"], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return f"note: Node is not on PATH; {need}"
+    m = re.match(r"v?(\d+)\.(\d+)", out)
+    if m and (int(m[1]), int(m[2])) < (22, 6):
+        return f"note: Node {out.lstrip('v')} is older than 22.6; {need}"
+    return None
 
 
 def start(folder, starter, dry_run, args):
@@ -98,13 +178,26 @@ def start(folder, starter, dry_run, args):
     ctx = _pick(args, folder)
     _install(folder, ctx, False, wrote)
     git(folder, "add", "-A")
-    git(folder, "commit", "-q", "-m", f"start {folder.name} with ade ({starter} starter)")
+    git(folder, "commit", "-q", "-m", msg(ctx, f"start {folder.name} with ade ({starter} starter)"))
     row = records.append(ctx, "card", {**card, "status": "open", "probed_at": stages.probe(ctx)}, prefix="c")
     ctx.state.mkdir(exist_ok=True)
-    host.write(ctx.state / "template.toml", host.read(install.TEMPLATE))
-    host.write(ctx.state / "kit.json", json.dumps({"kit": install.kit()}) + "\n")
+    _stamp(ctx)
+    note = _node_note(starter)
+    if note:
+        print(note)
     print(f"first card {row['id']}: {row['title']}\nnext: ade loop {row['id']}")
     return 0
+
+
+def _stamp(ctx):
+    """Write .ade/template.toml and .ade/kit.json; return the kit.json value they replaced (None if absent)."""
+    try:
+        old = json.loads(host.read(ctx.state / "kit.json"))["kit"]
+    except (OSError, ValueError, KeyError, TypeError):
+        old = None
+    host.write(ctx.state / "template.toml", host.read(install.TEMPLATE))
+    host.write(ctx.state / "kit.json", json.dumps({"kit": install.kit()}) + "\n")
+    return old
 
 
 def _news(ctx, old):
@@ -127,6 +220,23 @@ def _say_push(ctx):
     if have and name and git(ctx.root, "rev-parse", "-q", "--verify",
                              f"refs/remotes/{name}/{records.BRANCH}", check=False).returncode:
         print(f"records branch {records.BRANCH} is only on this machine: ade push")
+
+
+def _say_engine(ctx):
+    # One line: the builder's engine and the bill as ADE knows it (claude: config; any other engine: only that it is on PATH).
+    eng = providers.engine(ctx, "builder")
+    cmd = ctx.cfg["providers"].get(eng, {}).get("cmd") or [eng]
+    if eng == "claude":
+        print("builder engine: claude; claude lanes bill: " + loop.claude_bill(ctx))
+    else:
+        print(f"builder engine: {eng}, " + ("on PATH" if shutil.which(cmd[0]) else "not on PATH") + "; billing source unverified")
+
+
+def _say_land(ctx):
+    # Under push = "land" with a remote, says where a landing pushes and how a pull-request-only project changes that.
+    name = push.remote(ctx)
+    if name and ctx.cfg["git"]["push"] == "land":
+        print(f"each landing pushes {ctx.cfg['git']['main']} to {name}; a project taking changes only through pull requests sets [git] push = \"pr\" in ade.toml")
 
 
 def _leaves(t, pre=""):
@@ -159,7 +269,8 @@ def run(args, cwd):
     if (root is None or root == folder) and _empty(folder):
         return start(folder, args.starter or starters.DEFAULT, args.dry_run, args)
     if args.starter:
-        refuse("init.refused", f"--starter writes a new project, and {folder} already has files",
+        why = f"is inside the repository {root}" if root and root != folder else "already has files"
+        refuse("init.refused", f"--starter writes a new project, and {folder} {why}",
                "run it in an empty folder, or drop --starter to install ADE into this repository")
     if root is None and (folder / ".git").is_dir() and not any((folder / ".git").iterdir()):
         refuse("init.refused", f"{folder}/.git is empty, which is what an agent sandbox (Codex's default workspace-write) mounts read-only",
@@ -167,12 +278,22 @@ def run(args, cwd):
     if root is None:
         refuse("init.refused", f"{cwd} is not inside a git repository",
                "run `git init -b main` first, then `ade init`; or run `ade init` in an empty folder to start a project")
+    main = config.main_worktree(folder)
+    if main and main != root:  # a linked worktree: config.load reads the main checkout, so installing here would split the records
+        refuse("init.refused", f"{root} is a linked worktree of {main}, and ADE reads its config and records from the main checkout",
+               f"run ade init in {main}")
+    if git(root, "symbolic-ref", "-q", "HEAD", check=False).returncode and git(root, "rev-parse", "-q", "--verify", "HEAD", check=False).returncode == 0:
+        print("warning: HEAD is detached, so the 'ade init' commit lands on no branch; check out your trunk branch first")
+    if root != folder:
+        print(f"installing at {root} (the git repository root)")
     if not args.dry_run and not args.no_commit:
         _identity(root)
     install.check_json(root)
+    unborn = git(root, "rev-parse", "--verify", "-q", "HEAD", check=False).returncode != 0
     ctx = config.load_at(root)
-    made, kept = [], []
-    if not (root / "ade.toml").is_file():
+    made, kept, text = [], [], ""
+    first = not (root / "ade.toml").is_file()
+    if first:
         # An existing repo's quirks are read once, into the first ade.toml; each choice is printed with its reason.
         found, pick = survey.survey(root, ctx.cfg["git"]["remote"])
         print("\n".join(["ade init: this repository, as found"] + [f"  {x}" for x in found]))
@@ -182,8 +303,11 @@ def run(args, cwd):
             print(f"ade init: keeping {len(kept)} rule(s) from .claude/settings.json" + (" (--dry-run would write them to ade.toml):" if args.dry_run else " in ade.toml"))
             if args.dry_run:
                 print("\n".join(f"  {k:<5} {r}" for k, r in kept))
+                for k, r in kept:  # the real init writes them to ade.toml first, so the settings diff keeps them
+                    ctx.cfg["permissions"][k][r] = "kept from .claude/settings.json"
+        text = firstrun.with_defaults(survey.apply(host.read(install.TEMPLATE), pick), kept)  # the one text a dry run shows and a real run writes
         if not args.dry_run:
-            host.write(root / "ade.toml", firstrun.with_defaults(survey.apply(host.read(install.TEMPLATE), pick), kept))
+            host.write(root / "ade.toml", text)
             print("wrote ade.toml")
             made = ["ade.toml"]
             ctx = _pick(args, root)
@@ -191,21 +315,14 @@ def run(args, cwd):
     if firstrun.is_root() and (root / "ade.toml").is_file() and ctx.cfg["permissions"]["lane_mode"] == "bypassPermissions":
         print('ade.toml [permissions] lane_mode = "bypassPermissions": Claude Code refuses it as root; change it to "auto"')
     if "codex" in engines:
-        print("Codex lanes carry ADE's hooks as -c flags; accept them once per machine ('Trust all and continue') by opening Codex with:\n  "
-              + install.codex_open_command() + "\nuntil then Codex runs none of them; after an ADE update that changes a hook, accept again")
-        if install.ade_cmd() != "ade":
-            print("Codex hooks name this kit by its full path, so an ADE update in a new folder needs them accepted again; "
-                  "run ade link once so they read ade hook ... and survive updates")
         miss = install.codex_untrusted(ctx)
-        if miss and miss["sessions"]:
-            print(f"Codex has not yet trusted {len(miss['sessions'])} of ADE's {len(install.HOOKS)} hooks in this folder's .codex/hooks.json "
-                  "(your own Codex sessions): open Codex here and accept them when it asks")
-        if miss and miss["lanes"]:
-            print(f"Codex has not yet accepted {len(miss['lanes'])} of ADE's {len(install.HOOKS)} lane hooks (session flags): "
-                  "run the codex command above and choose 'Trust all and continue'")
-        if miss and miss["different"]:
-            print(f"Codex holds {len(miss['different'])} of ADE's hook keys trusted for a different hook: accept again "
-                  "with the codex command above (or open Codex here for your own sessions)")
+        cure = install.codex_trust_cure(miss)
+        if cure:
+            print(cure)
+        on_path = shutil.which("ade")
+        if not (on_path and install._this_kit(on_path)):
+            print("Codex hooks name this kit's folder, so an ADE update in a new folder moves them and needs them accepted again; "
+                  "run ade link once so they name a path that survives updates")
     if "codex" in engines and any(g.startswith("tracked:") for g in ctx.cfg["guards"]["secret_ok"]):
         print("secret_ok tracked: globs do not reach Codex lanes: its profile cannot express an allow, so they keep the plain deny")
     hid = sorted(p for p in guard.tracked(str(root)) if guard.secret(ctx.cfg, str(root / p), str(root), str(root)))
@@ -217,9 +334,6 @@ def run(args, cwd):
     if "codex" in engines and "{deny_reads}" not in cx_mode:  # an ade.toml from before every mode took the profile
         print(f"codex lanes run in {lane_mode} without {{deny_reads}}: [guards] secrets are not read-denied there "
               "(set [providers.codex] modes = { default = [\"{deny_reads}\"] } to guard them)")
-    for n in sorted(engines & set(ctx.cfg["providers"])):
-        if ctx.cfg["providers"][n].get("sandbox") == "os" and not providers.os_guard(ctx, root):
-            print(f"{n} lanes are not read-guarded here: no sandbox-exec (macOS) or bwrap (Linux) on PATH")
     if "claude" in engines:  # an ade.toml from before the template scrubbed more of the host session's environment
         have = ctx.cfg["providers"].get("claude", {}).get("scrub_env", [])
         lack = [e for e in tomllib.loads(host.read(install.TEMPLATE))["providers"]["claude"]["scrub_env"] if e not in have]
@@ -227,7 +341,8 @@ def run(args, cwd):
             print(f"[providers.claude] scrub_env lacks {', '.join(lack)}: claude lanes will inherit them from the host session "
                   "(add them to scrub_env, or delete the scrub_env line to take the template's)")
     md = root / "CLAUDE.md"  # Claude Code reads AGENTS.md only when there is no CLAUDE.md; never edited here
-    if "claude" in engines and md.is_file() and not re.search(r"(?m)^\s*@AGENTS\.md\s*$", host.read(md)):
+    linked = md.resolve() == (root / "AGENTS.md").resolve()  # one file under both names: an @AGENTS.md line in it would import itself
+    if "claude" in engines and md.is_file() and not linked and not re.search(r"(?m)^\s*@AGENTS\.md\s*$", host.read(md, errors="replace")):
         print("Claude Code reads CLAUDE.md instead of AGENTS.md here, so add the line `@AGENTS.md` to CLAUDE.md for Claude seats to see ADE's block")
     f = root / ".claude" / "settings.json"
     gone = install.removed(ctx, install.read_json(host.read(f), ".claude/settings.json")) if f.is_file() and not (kept and args.dry_run) else []  # a first dry run already listed them as kept
@@ -237,45 +352,67 @@ def run(args, cwd):
             print(f"  {kind:<5} {rule}")
         print("add them to [permissions.allow] or [permissions.deny] to keep them")
     _old_defaults(ctx)
-    changed, owned = _install(root, ctx, args.dry_run)
+    changed, owned = _install(root, ctx, args.dry_run, first=text, commit=not args.no_commit)
     left = []
+    _say_engine(ctx)
+    _say_land(ctx)
     if not args.dry_run:
         records.seed(ctx)
         if dropped := records.prune(ctx):
             print(f"ade init: archived {dropped} non-durable rows older than 30 days from .ade/records.jsonl to .ade/records-archive.jsonl")
         ctx.state.mkdir(exist_ok=True)
-        host.write(ctx.state / "template.toml", host.read(install.TEMPLATE))
-        try:
-            old = json.loads(host.read(ctx.state / "kit.json"))["kit"]
-        except (OSError, ValueError, KeyError, TypeError):
-            old = None  # a first install: no news
+        _trim_notes(ctx.state / "grep-notes.jsonl")
+        old = _stamp(ctx)  # None on a first install: no news
         if old and old != install.kit():
             _news(ctx, old)
-        host.write(ctx.state / "kit.json", json.dumps({"kit": install.kit()}) + "\n")
         _say_push(ctx)
         if not args.no_commit:
             # An init that stopped part-way left its files untracked (a fresh project has no tracked ones): commit those
-            # too. Tracked files stay the person's; git status -z lists untracked as "?? path" with no quoting.
+            # too, and "A " ones a refused commit left staged. Tracked files stay the person's; git status -z lists untracked as "?? path" with no quoting.
             owned = ["ade.toml", *owned, ".ade/kit.json", ".ade/template.toml", ".ade/news.md"]
             out = git(root, "status", "--porcelain", "-z", "--untracked-files=all", "--", *owned).split("\0")
-            left = [e[3:] for e in out if e.startswith("?? ") and e[3:] not in changed + made]
+            left = [e[3:] for e in out if e.startswith(("?? ", "A  ")) and e[3:] not in changed + made]
+    if args.dry_run:  # what the real run does beyond the file diffs above
+        if first:
+            print(f"would write ade.toml  {len(text.splitlines())} lines (lane_mode and engine choices as named above)")
+        if git(root, "rev-parse", "-q", "--verify", f"refs/heads/{records.BRANCH}", check=False).returncode:
+            print(f"would create branch {records.BRANCH} (the records live there)")
+        print("would write .ade/ (records.jsonl, template.toml, kit.json" + ("" if first else ", news.md on an upgrade") + ")")
     if (changed or made) and not args.dry_run:
         print(f"ADE's hooks and settings load only for an agent session started in {root}; an agent started elsewhere should be restarted from this folder.")
+    from ade.cli import _version  # the text `ade --version` prints
+    subject = f"{'install' if first or 'ade.toml' in left else 'refresh'} ade {_version()}"
     if not changed and not made and not left:
         print("ade init: up to date")
     elif args.dry_run:
-        print(f"ade init --dry-run: {len(changed)} file(s) would change; nothing written")
+        print(f"ade init --dry-run: {len(changed)} file(s) would change; nothing written"
+              + ("" if args.no_commit else f"; ade init will commit them as '{subject}' (--no-commit leaves them for you)"))
     elif args.no_commit:
         print("next: review and commit these files, then `ade card add` and `ade loop <card>`")
     else:
         # Exactly the files written, by path, so the person's other changes stay unstaged and out of the commit.
         # Ignored ones (settings.local.json) are written but never committed; git add refuses them by name.
         ignored = set(git(root, "check-ignore", "--", *made, *changed, *left, check=False).stdout.splitlines())
-        paths = [p for p in made + changed + left if p not in ignored]
+        # Per-machine files hold this machine's absolute ade path: never committed, even when the repo already tracks them.
+        local = {install.LOCAL, install.CODEX, install.AGY}
+        for f in git(root, "ls-files", "--", *sorted(local), check=False).stdout.splitlines():
+            print(f"{f} is per-machine (it holds this machine's ade path) and was left out of the commit; untrack it: git rm --cached {f}")
+        paths = [p for p in made + changed + left if p not in ignored and p not in local]
         if paths:
             git(root, "add", "--", *paths)
             # Files rewritten identical to HEAD (uninstall then init) leave nothing to commit.
             if git(root, "diff", "--cached", "--quiet", "--", *paths, check=False).returncode == 1:
-                git(root, "commit", "-q", "-m", "install ade", "--", *paths)
-                print("committed: install ade (undo: git reset --soft HEAD~1; --no-commit or --dry-run skips the commit)")
+                r = git(root, "commit", "-q", "-m", msg(ctx, subject), "--", *paths, check=False)
+                if r.returncode:
+                    last = (r.stderr.strip() or r.stdout.strip()).splitlines()[-1:] or ["no output"]
+                    print(f"ade init: the files are staged but the commit was refused: {last[0]}")
+                    print("cure: set [git] commit_prefix in ade.toml to what the commit-msg hook wants and rerun `ade init`, or commit the staged files by hand")
+                    return 1
+                print(f"committed: {subject} (undo: git reset --soft HEAD~1; --no-commit or --dry-run skips the commit)")
         print("next: `ade card add` and `ade loop <card>`")
+    if unborn and not args.dry_run:
+        # Lanes branch from committed files, so what a first commit left untracked is invisible to them.
+        rest = [x for x in git(root, "ls-files", "--others", "--exclude-standard").splitlines() if x]
+        if rest:
+            more = f" and {len(rest) - 3} more" if len(rest) > 3 else ""
+            print(f"note: this repo had no commits; {', '.join(rest[:3])}{more} still untracked: lanes branch from committed files: commit them first")

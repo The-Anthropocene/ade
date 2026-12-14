@@ -70,9 +70,9 @@ function scan(rows: Row[]): Flight | null {
   if (!id) return null
 
   const outcome: Record<string, string> = {}
-  for (const r of rows) {
-    if (r.type === 'journal' && r.card === id) outcome[text(r.stage)] = text(r.outcome)
-  }
+  const mine = rows.filter(r => r.type === 'journal' && r.card === id)
+  const start = Math.max(0, mine.map(r => text(r.stage)).lastIndexOf('lane')) // this run only: from the last lane row
+  for (const r of mine.slice(start)) outcome[text(r.stage)] = text(r.outcome)
   let current = false
   const marks = STAGES.map(s => {
     if (outcome[s] === 'advance' || outcome[s] === 'done') return '✓'

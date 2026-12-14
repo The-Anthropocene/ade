@@ -17,7 +17,7 @@ def prepare(root, names):
     of = {}  # file -> its namespaces
     for n in names:
         try:
-            found = _NAMESPACE.findall((Path(root) / n).read_text(errors="replace"))
+            found = _NAMESPACE.findall((Path(root) / n).read_text(encoding="utf-8-sig", errors="replace"))
         except OSError:
             continue
         of[n] = found

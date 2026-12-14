@@ -4,6 +4,7 @@
 # reads: source files, ade/ package source
 # writes: -
 import ast
+import functools
 from collections import Counter
 
 from ade import graph, host, install
@@ -20,16 +21,26 @@ def text_of(node):
     return "<set at run time>"
 
 
+@functools.cache
+def _kit_trees():
+    return [(p, ast.parse(host.read(p))) for p in sorted((KIT / "ade").rglob("*.py"))]
+
+
+@functools.cache
+def kit_calls(name):
+    """(file, call node) for every call to `name` with a constant first argument in the kit's source; parsed once per run."""
+    return [(p, node) for p, tree in _kit_trees() for node in ast.walk(tree)
+            if (isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", None)) == name
+                and node.args and isinstance(node.args[0], ast.Constant))]
+
+
 def refusals():
     """One entry per refuse() call whose code is a literal: code, cause, cure and file:line."""
     out = []
-    for p in sorted((KIT / "ade").rglob("*.py")):
-        for node in ast.walk(ast.parse(host.read(p))):
-            if (isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", None)) == "refuse"
-                    and node.args and isinstance(node.args[0], ast.Constant)):
-                rest = [text_of(a) for a in node.args[1:3]] + ["<set at run time>"] * 2
-                out.append({"code": node.args[0].value, "cause": rest[0], "cure": rest[1],
-                            "at": f"{p.relative_to(KIT)}:{node.lineno}"})
+    for p, node in kit_calls("refuse"):
+        rest = [text_of(a) for a in node.args[1:3]] + ["<set at run time>"] * 2
+        out.append({"code": node.args[0].value, "cause": rest[0], "cure": rest[1],
+                    "at": f"{p.relative_to(KIT)}:{node.lineno}"})
     return out
 
 
@@ -77,6 +88,8 @@ class Rows(list):
 
 
 def measure(ctx):
+    _kit_trees.cache_clear()  # each landing counts the kit as it stands, not as first parsed
+    kit_calls.cache_clear()
     b = ctx.cfg["budgets"]
     per = Counter()
     size = 0

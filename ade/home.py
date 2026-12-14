@@ -56,7 +56,7 @@ def _next(ctx):
     from ade.verbs import conduct
     from ade.verbs.handover import next_command
     cards, journal = records.merged(ctx, "card"), records.read(ctx, "journal")
-    open_cards = [c for c in cards.values() if c["status"] != "landed"]
+    open_cards = [c for c in cards.values() if c["status"] == "open"]
     if not open_cards:
         return "\nnext: ade card add <title> --path <glob> --done <line>"
     for c in open_cards:
@@ -76,8 +76,11 @@ def show(cwd):
         if r.code == "git.failed":
             print(r.render(), file=sys.stderr)
             return 2
-        here = "not set up here: `ade init` starts a project in an empty folder or installs into a repo"
-        greeting = firstrun.welcome()
+        if r.code == "config.missing":
+            here = "not set up here: `ade init` starts a project in an empty folder or installs into a repo"
+            greeting = firstrun.welcome()
+        else:
+            here = f"ade.toml is broken: {r.cause}"
     print(_paint("36", LOGO) + "   " + _paint("2", TAGLINE))
     print("\n" + "".join(line + "\n" for line in greeting) + f"{here}\n\n" + _paint("1", "What can I do?"))
     for group, rows in GROUPS:

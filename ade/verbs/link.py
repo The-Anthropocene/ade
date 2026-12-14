@@ -4,7 +4,6 @@
 # reads: PATH, the running ade's location
 # writes: ~/.local/bin/ade or ~/bin/ade (a sh script), or ade.cmd there or in WindowsApps on Windows; nothing else
 import hashlib
-from importlib import metadata
 import json
 import os
 import re
@@ -70,10 +69,7 @@ def _upgrade(old):
         return False
     here = install.kit().split()[0]  # as cli._version reads it: the checkout's pyproject, else the installed metadata
     if here == "unknown":
-        try:
-            here = metadata.version("atlas-ade")
-        except metadata.PackageNotFoundError:
-            return True
+        return True  # install.kit() already tried the metadata
     return _nums(found[0]) < _nums(here)
 
 
@@ -107,7 +103,15 @@ def run(args, cwd):
         return 0
     folders = open_
     if not folders:
-        print("no per-user folder on PATH to put a launcher in, so nothing was written. Either add one yourself:")
+        print("no per-user folder on PATH to put a launcher in, so nothing was written.")
+        if not nt and (Path.home() / ".local" / "bin").is_dir():
+            print("Put the existing ~/.local/bin on PATH with this one line in ~/.bashrc or ~/.zshrc, then open a new "
+                  "shell and run `ade link` again:")
+            print('  export PATH="$HOME/.local/bin:$PATH"')
+            print("An alias would reach only interactive shells, not an agent's commands or hooks:")
+            print(f"  alias ade='{cmd}'")
+            return 0
+        print("Either add one yourself:")
         print("  " + ("PowerShell:  Set-Alias ade " + cmd + "   (put it in $PROFILE to keep it)" if nt else
                       f"alias ade='{cmd}'   (put it in ~/.zshrc or ~/.bashrc to keep it)"))
         print("or create ~/.local/bin, put it on PATH, and run this again.")

@@ -57,6 +57,21 @@ def _listed(root, names=None):
     return git(root, "ls-files", "-co", "--exclude-standard").splitlines() if names is None else names
 
 
+def _shebang(first):
+    # The language an extensionless script's first line (at most 128 bytes) names, or None.
+    if not first.startswith(b"#!"):
+        return None
+    words = first[2:].decode("latin-1").split()
+    prog = PurePosixPath(words[0]).name if words else ""
+    if prog == "env":
+        prog = next((PurePosixPath(w).name for w in words[1:] if not w.startswith("-") and "=" not in w), "")
+    if prog.startswith("python"):
+        return "py"
+    if prog in ("sh", "bash", "dash", "zsh"):
+        return "sh"
+    return "ts" if prog == "node" else None
+
+
 def _sources(root, cfg, readers, names=None):
     names = _listed(root, names)
     by_ext = {e: lg for lg, r in readers.items() for e in r.EXTS}
@@ -70,10 +85,10 @@ def _sources(root, cfg, readers, names=None):
                 continue
             if lg is None and "." not in PurePosixPath(name).name:
                 with open(p, "rb") as f:
-                    first = f.readline()
-                lg = "py" if first.startswith(b"#!") and b"python" in first else None
+                    first = f.readline(128)
+                lg = _shebang(first)
             if lg or name.endswith(".md"):
-                yield name, host.read(p, errors="replace"), lg
+                yield name, host.read(p, errors="replace").removeprefix("﻿"), lg
         except FileNotFoundError:  # tracked but deleted in the worktree (not yet staged): it leaves the graph
             continue
         except OSError:  # a sandbox or secrets guard denies the read: build() carries this file's entry from the old graph
@@ -144,18 +159,25 @@ def _binds(root, cfg, names=None):
     return out
 
 
-def build(root, cfg):
+def own_new(root, globs):
+    """Untracked, not-ignored files under the card's path globs: the ones land commits with the card."""
+    return [n for n in git(root, "ls-files", "-o", "--exclude-standard").splitlines() if matches(n, list(globs))]
+
+
+def build(root, cfg, untracked=True, also=()):
+    # untracked=False lists tracked files only (init, in the person's checkout, must not commit their WIP);
+    # `also` names files init itself writes, which stay listed.
     root = Path(root)
     readers = lang.readers()
     tracked = _listed(root)
+    if not untracked:
+        keep = set(git(root, "ls-files").splitlines()) | set(also)
+        tracked = [n for n in tracked if n in keep]
     found = list(_sources(root, cfg, readers, tracked))
     unreadable = sorted(n for n, t, _ in found if t is None)
     old = {}
     if unreadable:  # only then is the committed graph consulted; a stale or conflicted one carries nothing
-        try:
-            old = load(root, cfg) or {}
-        except ValueError:
-            old = {}
+        old = load(root, cfg) or {}
     # An unreadable file keeps its committed files row (so it stays code) and its doc edges.
     code = {n: (t, lg) for n, t, lg in found if lg and t is not None}
     code.update({n: (None, old["files"][n]["lang"]) for n in unreadable if n in old.get("files", {})})
@@ -195,18 +217,12 @@ def build(root, cfg):
                 for hit in sorted(x for x in tracked if x != n and matches(x, [e[4:].strip()])):
                     if n not in callers.get(hit, []):
                         callers.setdefault(hit, []).append(n)
+    # Seeds are the tests a file reaches by no import or caller; tests_of walks callers up from them. A Rust file
+    # with an inline #[cfg(test)] module carries its own tests: it is its own seed.
     reach = {}
-    for t in (n for n, f in files.items() if f["test"]):
-        seen, todo = set(), list(files[t]["imports"])
-        while todo:
-            n = todo.pop()
-            if n not in seen:
-                seen.add(n)
-                todo += files[n]["imports"]
-        for n in seen:
-            reach.setdefault(n, set()).add(t)
-    for n in names & callers.keys():
-        reach[n] = set().union(*(reach.get(r, set()) for r in callers[n]))
+    for n, (text, lg) in code.items():
+        if n.endswith(".rs") and text and re.search(r"#\[cfg\(test\)\]", text):
+            reach.setdefault(n, set()).add(n)
     # A test whose header names a tracked folder or file (prose included) reaches everything at or under it, for test
     # selection only: callers, and so review and clash, are untouched.
     for t in (n for n, f in files.items() if f["test"]):
@@ -219,20 +235,23 @@ def build(root, cfg):
     # reaches it the same way; other readers are untouched.
     for t in (n for n, f in files.items() if f["test"] and f["lang"] == "py"):
         try:
-            lits = {x.value.rstrip("/") for x in ast.walk(ast.parse(code[t][0])) if isinstance(x, ast.Constant)
-                    and isinstance(x.value, str) and x.value.strip("/")}
-        except (SyntaxError, TypeError, MemoryError, RecursionError):
+            strs = [x.value for x in ast.walk(ast.parse(code[t][0])) if isinstance(x, ast.Constant)
+                    and isinstance(x.value, str) and x.value.strip("/")]
+            lits = {v.rstrip("/") for v in strs}
+            slashed = {v.rstrip("/") for v in strs if "/" in v}  # only a literal that held a '/' names a folder
+        except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
             continue
         for n in tracked:
             parts = n.split("/")
-            if n != cfg["graph"]["out"] and n != t and lits & {"/".join(parts[:i]) for i in range(1, len(parts) + 1)}:
+            if n != cfg["graph"]["out"] and n != t and (
+                    n in lits or slashed & {"/".join(parts[:i]) for i in range(1, len(parts))}):
                 reach.setdefault(n, set()).add(t)
     docs = _docs({n: t for n, t, lg in found if not lg and t is not None and not matches(n, cfg["graph"]["history"])}, files)
     for tok, mds in old.get("docs", {}).items():
         if tok in files and set(mds) & set(unreadable):
             docs[tok] = sorted(set(docs.get(tok, [])) | (set(mds) & set(unreadable)))
     return {"generated_by": "ade graph", "files": files, "callers": {k: sorted(set(v)) for k, v in sorted(callers.items()) if v},
-            "tests": {k: sorted(v) for k, v in sorted(reach.items()) if v},
+            "seeds": {k: sorted(v) for k, v in sorted(reach.items()) if v},
             "docs": dict(sorted(docs.items())), "binds": _binds(root, cfg, tracked), "unreadable": unreadable}
 
 
@@ -242,13 +261,54 @@ def render(g):
 
 def load(root, cfg):
     p = Path(root) / cfg["graph"]["out"]
-    return json.loads(host.read(p)) if p.is_file() else None
+    if not p.is_file():
+        return None
+    try:
+        g = json.loads(host.read(p))
+    except ValueError:  # merge markers or a half-written file read as no graph
+        return None
+    if isinstance(g, dict) and "tests" in g and "seeds" not in g:
+        return None  # pre-c1766 shape: reach lived in a closure map, not seeds; rebuild rather than read it half-blind
+    return g
 
 
-def comoves(g, rel, steps=3):
+def _climb(g, n):
+    """The tests whose import closure holds n: those found walking importers up from n."""
+    out, seen, todo = set(), set(), [n]
+    while todo:
+        x = todo.pop()
+        for r in g["callers"].get(x, []):
+            f = g["files"][r]
+            if x in f["imports"]:
+                if f["test"]:
+                    out.add(r)
+                if r not in seen:
+                    seen.add(r)
+                    todo.append(r)
+    return out
+
+
+def tests_of(g, n):
+    """The tests that reach file n: its seeds, the tests that import it, and for a non-code file those of each
+    caller, each caller itself counting when it is a test."""
+    seeds = g.get("seeds", {})
+
+    def base(x):
+        return _climb(g, x) | ({x} if x in seeds.get(x, ()) else set())
+    if n in g["files"]:
+        out = base(n)
+    else:
+        out = set()
+        for r in g["callers"].get(n, []):
+            out |= base(r) | ({r} if g["files"][r]["test"] else set())
+    return sorted(out | set(seeds.get(n, ())))
+
+
+def comoves(g, rel, root, steps=3):
     """Co-move edges X -> Y via G from code headers with 'reads: X' and 'writes: Y' (paths or globs, not '-'):
     for a file matching X, the (Y, G) pairs that are generated from it, then those generated from each Y, at most
-    `steps` from X; a file already seen is not followed again, so a loop ends."""
+    `steps` from X; a file already seen is not followed again, so a loop ends.
+    A writes entry counts only when it is a glob or a path that exists under `root`: prose names nothing to regenerate."""
     seen, out, level = {rel}, [], [rel]
     for _ in range(steps):
         nxt = []
@@ -257,7 +317,7 @@ def comoves(g, rel, steps=3):
                 if not f.get("header") or n == x or not any(matches(x, [r]) for r in paths(f["header"], "reads")):
                     continue
                 for y in paths(f["header"], "writes"):
-                    if y not in seen:
+                    if y not in seen and (any(c in y for c in "*?[") or (Path(root) / y).exists()):
                         seen.add(y)
                         out.append((y, n))
                         nxt.append(y)
@@ -289,7 +349,7 @@ def reach(g, globs, prose=()):
         for n in named:
             out.add(n)
             out.update(g["callers"].get(n, []))
-            out.update(g["tests"].get(n, []))
+            out.update(tests_of(g, n))
         if matches(pattern, prose):
             out.add(pattern)
         elif not any(g["files"].get(n, {}).get("imports") or n in g["callers"] for n in named):
@@ -302,7 +362,8 @@ def clash(a, b):
     def inside(x, d):
         return d == "/" or x.startswith(d)
     return bool(a & b) or any(inside(x, d) for d in a if d.endswith("/") for x in b) or \
-        any(inside(x, d) for d in b if d.endswith("/") for x in a)
+        any(inside(x, d) for d in b if d.endswith("/") for x in a) or \
+        any(matches(x, [y]) or matches(y, [x]) for x in a for y in b)  # a glob entry matching an entry opposite
 
 
 def select_tests(g, paths, cfg):
@@ -311,16 +372,18 @@ def select_tests(g, paths, cfg):
         return None  # proof-grade: the whole suite, never the graph's selection (CHARTER section 4)
     chosen, fallback = set(), False
     for p in paths:
+        if p == cfg["graph"]["out"]:
+            continue  # the regenerated graph is derived output; it selects no tests of its own
         f = g["files"].get(p)
         if matches(p, cfg["rigour"]["no_review"]):
-            chosen.update(g["tests"].get(p, []))  # prose reaches no code, but a test may read it
+            chosen.update(tests_of(g, p))  # prose reaches no code, but a test may read it
             continue
         # A test-tree helper (tests/helpers.py) is imported, never run: its importers stand in for it, as running
         # it alone finds no tests (exit 5). A real test file is imported by nothing, so it still selects itself.
-        if f and f["test"] and not (g["tests"].get(p) and any(p in o["imports"] for o in g["files"].values())):
+        if f and f["test"] and not (tests_of(g, p) and any(p in o["imports"] for o in g["files"].values())):
             chosen.add(p)
-        elif g["tests"].get(p):
-            chosen.update(g["tests"][p])
+        elif tests_of(g, p):
+            chosen.update(tests_of(g, p))
         else:
             fallback = True  # unknown or untested path: the small critical set stands in
     if fallback:

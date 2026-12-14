@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from ade import config, records
@@ -107,11 +108,18 @@ class RecordsBranch(FixtureCase):
         local = self.repo / ".ade" / "records.jsonl"
         local.parent.mkdir(exist_ok=True)
         # A repo that kept records before this card: rows on disk, no branch yet.
-        old = [{"type": "card", "id": "c1", "title": "old", "at": "2026-10-01T00:00:00+00:00"},
-               {"type": "journal", "text": "a cache row", "at": "2026-10-01T00:00:00+00:00"}]
+        then = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat(timespec="seconds")
+        old = [{"type": "card", "id": "c1", "title": "old", "at": then},
+               {"type": "journal", "text": "a cache row", "at": then}]
         local.write_text("".join(json.dumps(r) + "\n" for r in old))
         self.ade("card", "add", "new", "--path", "app/calc.py", "--done", "noted")
         self.assertEqual([(r["id"], r["title"]) for r in self.branch_rows()], [("c1", "old"), ("c2", "new")])
+        # Guards prune: an old cache row moves to the archive, a durable row (the card) never does.
+        ctx = config.load(str(self.repo))
+        self.assertEqual(records.prune(ctx), 1)
+        self.assertIn("c1", local.read_text())
+        self.assertNotIn("a cache row", local.read_text())
+        self.assertIn("a cache row", records._archive(ctx).read_text())
         local.unlink()
         self.ade("card", "add", "newer", "--path", "app/calc.py", "--done", "noted")
         cards = records.merged(config.load(str(self.repo)), "card")

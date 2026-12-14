@@ -46,4 +46,5 @@ def run(args, cwd):
                "write it as a plain `[parts]` header at line start with `off = [...]`, then rerun")
     host.write(f, new)
     print(f"{pid} is {state}; wrote ade.toml")
+    print("next: git add ade.toml && git commit -m 'ade.toml: parts' (lanes branch from committed files; ade init does not commit ade.toml)")
     return 0

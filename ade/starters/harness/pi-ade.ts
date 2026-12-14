@@ -17,8 +17,10 @@ const session = process.env.ADE_SESSION || randomUUID();
 function hook(name: string, cwd: string, data: Record<string, unknown>) {
   const r = spawnSync(ADE, ["hook", name], {
     cwd, input: JSON.stringify({ session_id: session, cwd, ...data }), encoding: "utf8",
-    shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(ADE), // a Windows .cmd launcher needs a shell
+    shell: process.platform === "win32" && (/\.(cmd|bat)$/i.test(ADE) || !/[\\/]/.test(ADE)), // a Windows .cmd launcher or bare name needs a shell
   });
+  if (r.error || (r.status !== 0 && !r.stdout)) // ade could not run: deny the call (only the bash and brief routes read this)
+    return { permissionDecision: "deny", permissionDecisionReason: `ade hook could not run: ${r.error?.message || `exit ${r.status}`}` } as Record<string, string>;
   try { return (JSON.parse(r.stdout || "{}").hookSpecificOutput || {}) as Record<string, string>; } catch { return {}; }
 }
 
@@ -26,6 +28,7 @@ function hook(name: string, cwd: string, data: Record<string, unknown>) {
 function route(tool: string, input: any): [string, Record<string, unknown>] | null {
   if (tool === "bash") return ["bash", { tool_name: "Bash", tool_input: { command: input.command } }];
   if (tool === "edit" || tool === "write") return ["brief", { tool_name: tool === "edit" ? "Edit" : "Write", tool_input: { file_path: input.path } }];
+  if (tool === "read" || tool === "grep") return ["read", { tool_name: "Read", tool_input: { file_path: input.path } }];
   return null;
 }
 

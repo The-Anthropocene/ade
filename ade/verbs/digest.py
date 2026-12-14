@@ -1,5 +1,5 @@
 # id: ade.verbs.digest
-# what: one short summary of a day: cards landed, cards parked with their open question, questions whose default applied; then any rule 7 lines (at most 3)
+# what: one short summary of a day: cards landed (or reverted), cards parked with their open question, questions whose default applied, an evidence line of proofs run and literal pins noted, repeat-refusal lines (at most 3), [land] ask globs an agent waved through five times running, and an idle note when no card has been in flight for 3 hours (--idle HOURS instead prints that idle signal as JSON)
 # cmd: ade digest [--day YYYY-MM-DD] [--idle HOURS]
 # reads: .ade/records.jsonl
 # writes: -
@@ -67,7 +67,7 @@ def waved(ctx):
         mine = [d for d in qs if any(config.matches(p, [g]) for p in d.get("paths") or [])]
         n = 0
         for d in reversed(mine):
-            if d.get("by") != "agent" or d["answer"].lower().split(":")[0].strip() != "land":
+            if d.get("by") != "agent" or decisions.form(d) != "land":
                 break
             n += 1
         if n >= 5:
@@ -98,9 +98,12 @@ def run(args, cwd):
         refuse("digest.day", f"cannot read day {args.day!r}", "use --day 2026-11-02")
     ctx = config.load(cwd)
     iso, yesterday = day.isoformat(), (day - timedelta(days=1)).isoformat()
-    rev = reverted(ctx, iso + " 00:00")
-    out = [f"{'reverted' if r['id'] in rev else 'landed'} {r['id']}" for r in records.read(ctx, "card", archive=True)
-           if r.get("status") == "landed" and r["at"][:10] == iso]
+    rev = reverted(ctx, iso + "T00:00:00+00:00")
+    first = {}  # one line per card: a card with several landed rows today names its first
+    for r in sorted(records.read(ctx, "card", archive=True), key=lambda r: r["at"]):  # oldest first
+        if r.get("status") == "landed" and r["at"][:10] == iso:
+            first.setdefault(r["id"], r)
+    out = [f"{'reverted' if i in rev else 'landed'} {i} {r['at'][11:16]} UTC" for i, r in first.items()]
     qs = [d for d in records.merged(ctx, "decision").values() if "deadline" in d]
     # A park is dated by when its question was filed: an over-share park's deadline is the reset's eve, not today.
     filed = {r["id"] for r in records.read(ctx, "decision", archive=True) if r.get("card") and r["at"][:10] == iso}
@@ -114,7 +117,7 @@ def run(args, cwd):
     pins = [(f, n) for r in outs for f, n in r.get("pins", {}).items()]
     if n_proofs or pins:
         out.append(f"evidence: {n_proofs} proofs run across {sum(1 for r in outs if r.get('proofs'))} cards; {sum(n for _, n in pins)} literal pins noted in {len({f for f, _ in pins})} files")
-    out += [l for l in budget.fired(ctx).splitlines() if l.startswith("rule 7:")][:3]  # a stop that keeps firing on accepted work
+    out += [l for l in budget.fired(ctx).splitlines() if "cards that landed anyway;" in l][:3]  # a stop that keeps firing on accepted work
     out += waved(ctx)
     out = out or [f"nothing on {iso}"]
     if line := idle_line(ctx):

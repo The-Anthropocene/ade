@@ -3,10 +3,12 @@
 # cmd: -
 # reads: ade.toml, ade/template.toml
 # writes: -
+import difflib
 import fnmatch
 import json
 import os
 import subprocess
+import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,7 +56,9 @@ def toplevel(cwd):
 def main_worktree(cwd):
     # Lanes are worktrees elsewhere on disk; records and config belong to the main checkout.
     out = _git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel")
-    if out is None:
+    if out is None or "--path-format" in out:  # git before 2.31 fails or echoes the option
+        if toplevel(cwd):
+            refuse("git.failed", "ADE needs git 2.31 or newer", "run `git --version`, then install git 2.31 or newer and rerun the same ade command")
         return None
     common, _, top = out.partition("\n")
     common = Path(common).resolve()
@@ -62,7 +66,22 @@ def main_worktree(cwd):
 
 
 CHOICES = {("usage", "plan"): tuple(PLANS), ("usage", "unit"): ("dollars", "meter", "plan_dollars"),
-           ("land", "strays"): ("off", "warn")}
+           ("land", "strays"): ("off", "warn"), ("git", "push"): ("land", "pr", "manual"),
+           ("review", "engine"): ("same", "opposite"), ("conduct", "answerer"): ("person", "agent"),
+           ("conduct", "follow_stop"): ("day", "never"), ("cockpit", "mode"): ("cli", "orca", "herdr", "auto"),
+           ("cockpit", "band"): ("terminal", "auto", "off")}
+
+
+ROLE_KEYS = ("provider", "what", "models", "effort", "tools", "args", "system_prompt", "subagents", "voice", "profiles")
+
+
+def _role_keys(cfg):  # warn, never refuse: an unknown key (engine for provider) is otherwise ignored without a word
+    for role, r in cfg.get("roles", {}).items():
+        for k in r if isinstance(r, dict) else ():
+            if k not in ROLE_KEYS:
+                alias = {"engine": "provider", "harness": "provider", "model": "models"}  # spelling alone cannot link these
+                near = [alias[k]] if k in alias and alias[k] in ROLE_KEYS else difflib.get_close_matches(k, ROLE_KEYS, 1, 0.3)
+                print(f"ade: warning: [roles.{role}] {k} is not a known key" + (f"; did you mean {near[0]}?" if near else ""), file=sys.stderr)
 
 
 def load_at(root, own=True):  # own=False: the template alone, for a broken ade.toml
@@ -70,7 +89,11 @@ def load_at(root, own=True):  # own=False: the template alone, for a broken ade.
     f = Path(root) / "ade.toml"
     if own and f.is_file():
         try:
-            cfg = merge(cfg, tomllib.loads(host.read(f)))
+            mine = tomllib.loads(host.read(f))
+            kit = cfg["protected"]["paths"]  # [protected] paths from ade.toml add to the kit's own, never replace them
+            cfg = merge(cfg, mine)
+            cfg["protected"]["kit"] = kit  # guard.cure tells a project's own path from the kit's
+            cfg["protected"]["paths"] = kit + [p for p in mine.get("protected", {}).get("paths", []) if p not in kit]
         except tomllib.TOMLDecodeError as e:
             refuse("config.value", f"ade.toml is not valid TOML: {e}", "fix that line in ade.toml, then rerun")
     for kind in ("allow", "deny"):  # a rule set to false in ade.toml drops the template's rule, for every reader
@@ -79,6 +102,8 @@ def load_at(root, own=True):  # own=False: the template alone, for a broken ade.
     _flight(cfg, json.loads(os.environ.get("ADE_FLIGHT") or "{}"))
     from ade.providers import check_pass_env  # here, not at the top: providers imports install, which imports config
     check_pass_env(cfg)
+    if own:
+        _role_keys(cfg)
     for (sec, key), ok in CHOICES.items():  # one table of the values a key takes; a typo refuses here, never guessed
         if cfg.get(sec, {}).get(key, ok[0]) not in ok:
             refuse("config.value", f"[{sec}] {key} = {cfg[sec][key]!r} is not a value", f"use one of: {', '.join(ok)}")

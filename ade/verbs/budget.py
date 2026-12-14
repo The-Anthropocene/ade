@@ -1,5 +1,5 @@
 # id: ade.verbs.budget
-# what: print core lines, hooks, refusal codes and tests against their budgets; fails when a hard row is over (component rows are notes); --refusals counts firings
+# what: print core lines against [budgets] (off until core globs are listed), plus hooks, refusal codes and tests in the kit itself; fails when a hard row is over (component rows are notes); --refusals counts firings
 # cmd: ade budget [--refusals] [--tests]
 # reads: source files, .claude/settings.json, .ade/records.jsonl (refusal, journal, test_red and outcome rows)
 # writes: -
@@ -36,7 +36,7 @@ def fired(ctx):
     counts = {code: [0, 0] for code in budget.refusal_codes()}
     cards = {}
     parks = [dict(r, code=f"park: {r['stage']}: {(r.get('note') or '').split(':')[0]}")
-             for r in records.read(ctx, "journal") if r.get("outcome") == "needs-judgement"]  # a park counts like a refusal
+             for r in records.read(ctx, "journal") if r.get("outcome") == "needs-judgement" and not (r.get("note") or "").startswith("[")]  # a park counts like a refusal; a '[' note is a stage refusal already counted
     for r in records.read(ctx, "refusal") + parks:
         n = counts.setdefault(r["code"], [0, 0])
         n[0] += 1
@@ -44,7 +44,8 @@ def fired(ctx):
             n[1] += 1
             cards.setdefault(r["code"], set()).add(r["card"])
     lines = [f"{code:<24} {n[0]:>5} fired {n[1]:>5} on cards that landed after" for code, n in sorted(counts.items())]
-    lines += [f"rule 7: {c} fired on {len(cards[c])} cards that landed anyway; make it a setting, sharpen it or retire it"
+    lines += [f"{c} stopped {len(cards[c])} cards that landed anyway; `ade config {c}` shows its cause and cure; "
+              "a refusal that stops cards which land anyway may itself be the defect: make it a setting, sharpen it or retire it (rule 7)"
               for c in sorted(cards) if len(cards[c]) >= 2]
     return "\n".join(lines + [f"cards landed: {len(landed)}"])
 

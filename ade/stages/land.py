@@ -19,15 +19,19 @@ import tempfile
 import time
 from pathlib import Path
 
-from ade import budget, graph, host, install, parts, push, records
+from ade import budget, decisions, graph, host, install, parts, push, records
 from ade.config import KIT, load_at, matches
-from ade.gitx import git
+from ade.gitx import git, msg
 from ade.refuse import Refusal, refuse
 from ade.stages import lane, review, test
 from ade.stages import Result, branch, cached, lane_path, main, touched, tree
 
 RESIDUALS = "residuals"
 KEEP_LOGS = 20  # landed lanes' provider output, newest first; older ones go, their usage rows stay
+
+
+MANIFESTS = {"pyproject.toml", "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "uv.lock",
+             "poetry.lock", "Cargo.toml", "Cargo.lock", "go.mod", "go.sum", "Gemfile", "Gemfile.lock"}
 
 
 def keep_log(ctx, card_id):
@@ -37,7 +41,7 @@ def keep_log(ctx, card_id):
         out.mkdir(exist_ok=True)
         src.replace(out / f"{card_id}.log")
     for old in (src.parent).glob(f"{card_id}.*"):  # prompt and start-mark files; locks stay with the loop
-        if old.name.endswith((".prompt.md", ".hooked")):
+        if old.name.endswith((".prompt.md", ".hooked", ".settings.json")):
             with contextlib.suppress(OSError):
                 old.unlink()
     for old in sorted(out.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[KEEP_LOGS:]:
@@ -47,7 +51,7 @@ def keep_log(ctx, card_id):
 def unfed(ctx, lp, c, paths, key="require"):
     """Code files the lane added or changed that lack what [graph] <key> (require or note) asks for, as
     (path, missing) pairs."""
-    g, gcfg = graph.load(lp, ctx.cfg) or {"files": {}, "tests": {}}, ctx.cfg["graph"]
+    g, gcfg = graph.load(lp, ctx.cfg) or {"files": {}, "callers": {}}, ctx.cfg["graph"]
     want = gcfg.get(key, [])
     out = []
     for p in paths:
@@ -55,7 +59,7 @@ def unfed(ctx, lp, c, paths, key="require"):
         if not f or f["test"] or matches(p, ctx.cfg["rigour"]["no_review"]) or matches(p, gcfg["untested_ok"]):
             continue  # gone, a test itself, prose, or an argued exception
         missing = []
-        if "tests" in want and not g["tests"].get(p):
+        if "tests" in want and not graph.tests_of(g, p):
             missing.append("a test that reaches it")
         if "header" in want and not f["header"]:
             missing.append("the five-line header")
@@ -141,9 +145,20 @@ def rework_note(d):
     return text.strip() if d.get("rec") == "land" and sep and head.strip().lower() == "rework" else None
 
 
+def _pr_text(c, cid):
+    """The (title, body) of a card's pull request, the same whichever path opens it."""
+    first = c["title"].split(". ")[0].rstrip(".")
+    if len(first) > 72:  # cut at a whole word, "..." included in the 72
+        first = first[:69].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..." if " " in first[:70] else first[:69] + "..."
+    body = f"{c['title']}\n\n" + (f"Why: {c['why']}\n\n" if c.get("why") else "") + f"Done when: {c.get('done', '')}"
+    return f"{cid}: {first}", body
+
+
 def approver(ctx, c):
     """[git] push = "pr", gh present: push ade/<card> (never forced), open its PR if none, and return the login of a
     human account other than the one gh pushes with whose latest review is APPROVED; None otherwise (and with no gh)."""
+    if os.environ.get("ADE_PROVIDER") == "fake":  # a rehearsal never pushes or opens a PR; same guard as ship()
+        return None
     gh, name, head = shutil.which("gh"), ctx.cfg["git"]["remote"], branch(c["id"])
     if not gh or ctx.cfg["git"]["push"] != "pr":
         return None
@@ -153,17 +168,18 @@ def approver(ctx, c):
     if git(ctx.root, "push", "-q", name, f"{head}:refs/heads/{head}", check=False, env=push.QUIET).returncode:
         return None
     if run("pr", "view", head, "--json", "number").returncode:
-        run("pr", "create", "--base", main(ctx), "--head", head, "--title", f"{c['id']}: {c['title'].split('. ')[0][:72]}",
-            "--body-file", "-", input=f"{c['title']}\n\nDone when: {c.get('done', '')}")
+        title, body = _pr_text(c, c["id"])
+        run("pr", "create", "--base", main(ctx), "--head", head, "--title", title, "--body-file", "-", input=body)
     n, me = run("pr", "view", head, "--json", "number", "--jq", ".number"), run("api", "user", "--jq", ".login")
     if n.returncode or me.returncode:
         return None
+    tip = git(ctx.root, "rev-parse", head)
     r = run("api", "--paginate", f"repos/{{owner}}/{{repo}}/pulls/{n.stdout.strip()}/reviews", "--jq",
-            '.[] | select(.state != "COMMENTED") | [.user.login, .user.type, .state] | @tsv')
+            '.[] | select(.state != "COMMENTED") | [.user.login, .user.type, .state, .commit_id] | @tsv')
     last = {}
     for line in r.stdout.splitlines() if not r.returncode else []:
-        who, kind, state = line.split("\t")
-        last[who] = (kind, state)
+        who, kind, state, sha = line.split("\t")
+        last[who] = (kind, state if sha == tip else "STALE")
     return next((w for w, (k, st) in last.items() if k == "User" and st == "APPROVED" and w != me.stdout.strip()), None)
 
 
@@ -180,26 +196,29 @@ def asked(ctx, c):
     held, last = False, next((d for d in reversed(mine) if d.get("rec") == "land"), {})
     rehold = any(d.get("held") and rework_note(d) is not None for d in mine)
     # The newest land question answered anything but 'land' or 'rework: TEXT' (a bare 'rework') is no answer: ask again.
-    rehold = rehold or ("answer" in last and not last["answer"].lower().startswith("land") and rework_note(last) is None)
+    rehold = rehold or ("answer" in last and decisions.form(last) != "land" and rework_note(last) is None)
+    agent_ok = decisions.agent_answers(ctx)  # an agent's own 'land' answer counts only then
+    # The newest held land question answered 'land' by anyone but a person keeps holding, unless agent_ok.
+    nh = next((d for d in reversed(mine) if d.get("rec") == "land" and d.get("held")), {})
+    rehold = rehold or (not agent_ok and decisions.form(nh) == "land" and nh.get("by") != "person")
     if not hit and (ctx.cfg["land"].get("hold") == c["id"] or q or rehold):  # --hold-land, its open question, or a rework
         held = q.get("held", False) if q else bool(last.get("held")) or ctx.cfg["land"].get("hold") == c["id"]  # a hold question names the card's paths, so decide --list finds it
         hit = (q or last).get("paths") or c.get("paths") or ["(--hold-land)"]
-    agent_ok = ctx.cfg.get("conduct", {}).get("answerer") == "agent"  # an agent's own 'land' answer counts only then
     lp = lane_path(ctx, c["id"])
     own = [p for p in names if matches(p, ctx.cfg["protected"]["paths"]) and p != "ade.toml"] if (lp / ".git").exists() and own_generator(ctx, c, lp) else []
     if own:  # rendered by the lane's own generator: a person's answer only, never an agent's
         hit, agent_ok = hit + [p for p in own + [GENERATOR] if p not in hit], False
-    if not hit or any(d.get("answer", "").lower().startswith("land") and (agent_ok or d.get("by") == "person") for d in mine):
+    if not hit or any(decisions.form(d) == "land" and (agent_ok or d.get("by") == "person") for d in mine):
         return None
     why = (f"{c['id']} held by --hold-land: lands only on an answer to its question" if held
            else f"{c['id']} touches {hit[0]}, which lands only on an answer to its question")
-    if any(d.get("answer", "").lower().startswith("land") for d in mine):
+    if any(decisions.form(d) == "land" for d in mine):
         why += "; the land answer was not stamped by a person (agent, unknown or unstamped): a person runs `ade decide --answer QID land` at a terminal"
     if q is None:
         q = records.append(ctx, "decision", {"text": why, "paths": list(hit), "kind": "question", "rec": "land",
                                              "default": "", "deadline": records.today().isoformat(), "card": c["id"],
                                              **({"held": True} if held else {}),
-                                             **({"answerer": "agent"} if ctx.cfg.get("conduct", {}).get("answerer") == "agent" else {})}, prefix="d")
+                                             **({"answerer": "agent"} if decisions.agent_answers(ctx) else {})}, prefix="d")
     # [land] github_approval (off by default): a person's GitHub approval of the card's PR answers it, never for a protected path
     on = ctx.cfg["land"].get("github_approval", False) and not any(matches(p, ctx.cfg["protected"]["paths"]) for p in hit)
     who = approver(ctx, c) if on else None
@@ -308,6 +327,25 @@ def new_pins(ctx, c, paths):
     return out
 
 
+KEY_SHAPE = re.compile(r"AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|PRIVATE KEY")
+
+
+def key_lines(ctx, c):
+    # FILE:N of each added line in the lane's diff that has the shape of a key; a note only.
+    out, f, n = [], None, 0
+    for ln in git(ctx.root, "diff", "-U0", f"{main(ctx)}...{branch(c['id'])}", check=False).stdout.splitlines():
+        if ln.startswith("+++ "):
+            f = ln[6:] if ln.startswith("+++ b/") else None
+        elif ln.startswith("@@"):
+            m = re.search(r"\+(\d+)", ln)
+            n = int(m.group(1)) if m else 0
+        elif ln.startswith("+") and f:
+            if KEY_SHAPE.search(ln):
+                out.append(f"{f}:{n}")
+            n += 1
+    return out
+
+
 @contextlib.contextmanager
 def merged_tree(ctx, rev="HEAD"):
     # rev (default HEAD) checked out detached beside the main checkout, so the person's uncommitted edits never colour a test result.
@@ -366,26 +404,40 @@ def backstop(ctx, c, t, before, rev="HEAD"):
     return None
 
 
+def settle(ctx, root):
+    """A merge stopped in root: when every unmerged path is the graph out file or a generated skill copy, render the
+    graph on the merged tree, write each conflicted skill copy from install.skill(), stage them; the paths staged when none is left, else False."""
+    from ade.stages import build  # build imports land, so only here
+    skills = (install.SKILL, install.SKILL_CODEX)
+    files = git(root, "diff", "--name-only", "--diff-filter=U", check=False).stdout.splitlines()
+    if not files or not set(files) <= {ctx.cfg["graph"]["out"], *skills}:
+        return False
+    for x in files:  # first, so a kit lane's own render (regenerate, next) wins over the running ade's
+        if x in skills:
+            host.write(root / x, install.skill())
+    try:
+        written = build.regenerate(ctx, root, untracked=False)
+    except subprocess.CalledProcessError:
+        return False
+    git(root, "add", "--", *written, *files)  # a conflicted skill copy regenerate left alone is resolved too
+    return written
+
+
 def lane_merge(ctx, c, lp, check=None):
     """Merge trunk into the lane here (a merge commit, never a rebase), so paths a sandboxed seat cannot write
     (.claude/skills, agents, settings) arrive through ADE's own git. Returns the cure: the unmerged files, or clean;
     check (the command failing on main, from the backstop) adds fixing it in the lane before the loop."""
-    r = git(lp, "merge", "--no-ff", "-q", "--autostash", "-m", f"catch up {c['id']} with {main(ctx)}", main(ctx), check=False)
+    r = git(lp, "merge", "--no-ff", "-q", "--autostash", "-m", msg(ctx, f"catch up {c['id']} with {main(ctx)}"), main(ctx), check=False)
     kept = " (your uncommitted edit conflicts with trunk and is kept in the stash: `git stash list`, then pop and resolve)" if not r.returncode and "resulted in conflicts" in (r.stderr or "") + (r.stdout or "") else ""
     if not r.returncode:
         fix = f"fix `{check}` in the lane, commit, then " if check else ""
         return f"trunk is merged into the lane with no clash{kept}; {fix}`ade loop {c['id']}`"
     files = git(lp, "diff", "--name-only", "--diff-filter=U", check=False).stdout.splitlines()
-    out = ctx.cfg["graph"]["out"]
-    if out in files:  # the generated graph is never a file to resolve: render it on the merged tree and stage it
-        from ade.stages import build  # build imports land, so only here
-        try:
-            build.regenerate(ctx, lp)
-            git(lp, "add", "--", out, *[x for x in (install.SKILL, install.SKILL_CODEX) if (lp / x).is_file()])
-            files.remove(out)
-        except subprocess.CalledProcessError:
-            pass
-        if not files and not git(lp, "commit", "-q", "--no-edit", check=False).returncode:
+    written = settle(ctx, lp)
+    if written:  # the generated graph and skill copies are never files to resolve: render them on the merged tree
+        files = []
+        git(lp, "add", "--", *written)
+        if not git(lp, "commit", "-q", "--no-edit", check=False).returncode:
             fix = f"fix `{check}` in the lane, commit, then " if check else ""
             return f"trunk is merged into the lane with the graph rendered anew; {fix}`ade loop {c['id']}`"
     if not files:
@@ -395,19 +447,24 @@ def lane_merge(ctx, c, lp, check=None):
 
 
 def regenerated(ctx, c):
-    """A merge stopped on conflicts: if the graph out file is the only unmerged path, render it on the merged tree,
-    stage it and commit the merge; True when done. Any other conflicting path leaves the merge for the caller to abort."""
-    from ade.stages import build  # build imports land, so only here
-    out = ctx.cfg["graph"]["out"]
-    if git(ctx.root, "diff", "--name-only", "--diff-filter=U").splitlines() != [out]:
+    """A merge stopped on conflicts: if only the graph out file and the generated skill copies are unmerged, render them on the merged tree,
+    stage them and commit the merge; True when done. Any other conflicting path leaves the merge for the caller to abort."""
+    mine = dirty(ctx)  # read before the render: a person's own skill edit is never staged into the merge commit
+    if not settle(ctx, ctx.root):  # not only generated files, or the render failed: the caller aborts the merge
         return False
-    mine = dirty(ctx)  # read before regenerate: a person's own skill edit is never staged into the merge commit
-    try:
-        build.regenerate(ctx, ctx.root)
-    except subprocess.CalledProcessError:  # the render failed: leave the merge for the caller to abort
-        return False
-    git(ctx.root, "add", "--", out, *[x for x in (install.SKILL, install.SKILL_CODEX) if x not in mine and (ctx.root / x).is_file()])
+    git(ctx.root, "add", "--", *[x for x in (install.SKILL, install.SKILL_CODEX) if x not in mine and (ctx.root / x).is_file()])
     return not git(ctx.root, "commit", "-q", "--no-edit", check=False).returncode
+
+
+def squashed(ctx):
+    """True when FETCH_HEAD's tree is the tree of a local-trunk first-parent commit since the merge base: the remote
+    squash-merged work that already landed here, so a real merge would only replay it as conflicts."""
+    base = git(ctx.root, "merge-base", "HEAD", "FETCH_HEAD", check=False)
+    if base.returncode:
+        return False
+    tree = git(ctx.root, "rev-parse", "FETCH_HEAD^{tree}")
+    trees = git(ctx.root, "log", "--first-parent", "--format=%T", f"{base.stdout.strip()}..HEAD")
+    return tree.strip() in trees.split()
 
 
 def catch_up(ctx, cid=None):
@@ -417,7 +474,14 @@ def catch_up(ctx, cid=None):
     before = git(ctx.root, "rev-parse", "HEAD")
     if git(ctx.root, "fetch", "-q", name, f"refs/heads/{trunk}", check=False, env=push.QUIET).returncode:
         return False
-    merge = git(ctx.root, "merge", "-q", "--no-ff", "--autostash", "-m", f"catch up with {name}/{trunk}", "FETCH_HEAD", check=False)
+    if squashed(ctx):  # origin squashed work that already landed here: record the merge, keep this tree as it is
+        if git(ctx.root, "merge", "-q", "--no-ff", "-s", "ours", "-m", msg(ctx, f"catch up with {name}/{trunk}"), "FETCH_HEAD",
+               check=False).returncode == 0:
+            print(f"{name}/{trunk} is a squash of landed work; recorded without changes")
+            return True
+        git(ctx.root, "merge", "--abort", check=False)
+        return False
+    merge = git(ctx.root, "merge", "-q", "--no-ff", "--autostash", "-m", msg(ctx, f"catch up with {name}/{trunk}"), "FETCH_HEAD", check=False)
     if not merge.returncode and "resulted in conflicts" in (merge.stderr or "") + (merge.stdout or ""):  # the edit would not go back on cleanly
         print("your uncommitted edit conflicts with the merge and is kept in the stash\n"
               "cure: git stash list; resolve, then git stash drop")
@@ -432,13 +496,20 @@ def catch_up(ctx, cid=None):
                   + (f"\ncure: commit or stash {' '.join(files)}, then ade land {cid or ''}".rstrip() if files else ""))
         git(ctx.root, "merge", "--abort", check=False)
         return False
+    merged = git(ctx.root, "rev-parse", "HEAD")
     with merged_tree(ctx) as wt:
         g = graph.build(wt, ctx.cfg)
         vals = test.values(ctx, wt, before)
-        outs = [test._run(ctx, host.substitute(t, **vals), wt) for t in test.commands(ctx.cfg, g, None)]
-    red = [out for rc, out in outs if rc]
+        argvs = [host.substitute(t, **vals) for t in test.commands(ctx.cfg, g, None)]
+        outs = [(a, *test._run(ctx, a, wt)) for a in argvs]
+    red = [(a, out) for a, rc, out in outs if rc]
     if red:
-        print("red after merge: " + (red[0].strip().splitlines() or [""])[-1])
+        print("red after merge: " + (red[0][1].strip().splitlines() or [""])[-1]
+              + "\n" + test.failed_names(*red[0]))
+        if git(ctx.root, "rev-parse", "HEAD") != merged:  # a commit arrived while the suite ran: never reset it away
+            print("main moved during the catch-up; nothing was reset. Arrived:\n"
+                  + (git(ctx.root, "log", "--oneline", f"{merged}..HEAD", check=False).stdout.strip() or "(main left the merge)"))
+            return False
         back = git(ctx.root, "reset", "-q", "--keep", before, check=False)
         if back.returncode:  # the carried edit touches a file the merge changed: trunk stays on the merge
             err = (back.stderr or "") + (back.stdout or "")
@@ -447,6 +518,15 @@ def catch_up(ctx, cid=None):
                   f"cure: commit or stash them, then git reset --keep {before}, then ade land {cid or ''}".rstrip())
         return False
     return True
+
+
+def _push_records(ctx, cid):
+    """Push the records branch; a refusal is printed and counted against the card, never raised."""
+    try:
+        push.push(ctx, trunk=False)
+    except Refusal as r:
+        print(r.render())
+        records.fired(ctx, r, cid)
 
 
 def open_pr(ctx, c, sha=None):
@@ -484,16 +564,8 @@ def open_pr(ctx, c, sha=None):
     if row.get("status") == "landed" and row.get("commit") != tip:  # a renumbered landing is re-pointed: say so, append the true row
         print(f"{cid}'s landed row cites {(row.get('commit') or '?')[:10]} but {head} points at {tip[:10]}; a corrected row is appended")
         records.append(ctx, "card", {"id": cid, "status": "landed", "commit": tip})
-        try:
-            push.push(ctx, trunk=False)  # the corrected row goes up with the records branch
-        except Refusal as r:
-            print(r.render())
-            records.fired(ctx, r, cid)
-    first = c["title"].split(". ")[0].rstrip(".")
-    if len(first) > 72:  # cut at a whole word, "..." included in the 72
-        first = first[:69].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..." if " " in first[:70] else first[:69] + "..."
-    title = f"{cid}: {first}"  # short; the full title is in the body
-    body = f"{c['title']}\n\n" + (f"Why: {c['why']}\n\n" if c.get("why") else "") + f"Done when: {c.get('done', '')}"
+        _push_records(ctx, cid)  # the corrected row goes up with the records branch
+    title, body = _pr_text(c, cid)  # short title; the full one is in the body
     cmd = ["gh", "pr", "create", "--base", trunk, "--head", head, "--title", title, "--body-file", "-"]  # body on stdin: cmd.exe ends an argument at a newline
     if stuck:
         print(f"{name}/{trunk} could not be merged into {trunk}; nothing was pushed\n"
@@ -521,8 +593,21 @@ def open_pr(ctx, c, sha=None):
             url = ""
         if url:
             return f"; PR opened: {url}"
+        v = subprocess.run([gh, "pr", "view", head, "--json", "url"], cwd=ctx.root, capture_output=True, text=True, encoding="utf-8")
+        try:  # a PR for this head is already open (the approver opened it): report it
+            url = json.loads(v.stdout)["url"] if not v.returncode else ""
+        except (ValueError, KeyError, TypeError):
+            url = ""
+        if url:
+            return f"; PR already open: {url}"
     print(f"{head} is pushed but no pull request was opened ({why}).\ncure: run `{shlex.join(cmd)}`")
     return "; branch pushed, no PR (see above)"
+
+
+def trunk_moved(ctx):
+    """True when freshly fetched remote trunk holds a commit this checkout lacks (FETCH_HEAD is not an ancestor of HEAD)."""
+    git(ctx.root, "fetch", "-q", ctx.cfg["git"]["remote"], f"refs/heads/{main(ctx)}", check=False, env=push.QUIET)
+    return git(ctx.root, "merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD", check=False).returncode != 0
 
 
 def ship(ctx, c=None, sha=None):
@@ -543,8 +628,8 @@ def ship(ctx, c=None, sha=None):
         try:
             rows = push.push(ctx)
         except Refusal as r:
-            if r.code != "push.rejected" or not catch_up(ctx, c and c["id"]):
-                raise
+            if r.code != "push.rejected" or not trunk_moved(ctx) or not catch_up(ctx, c and c["id"]):
+                raise  # a rule's refusal (a protected trunk) leaves trunk where it was: no merge, no second suite run
             rows = push.push(ctx)
     except Refusal as r:
         print(r.render())
@@ -556,9 +641,11 @@ def ship(ctx, c=None, sha=None):
 def merge_of(ctx, c):
     """The merge commit on main that took this lane's tip and its first parent, or None: a landing cut off after its merge is finished, not redone."""
     tip = git(ctx.root, "rev-parse", branch(c["id"]))
-    for line in git(ctx.root, "log", "--merges", "--first-parent", "--format=%H %P", main(ctx)).splitlines():
+    lead = msg(ctx, f"land {c['id']}:")
+    for line in git(ctx.root, "log", "--merges", "--first-parent", "--format=%H %P\t%s", f"{tip}..{main(ctx)}").splitlines():
+        line, _, subject = line.partition("\t")
         sha, *parents = line.split()
-        if len(parents) == 2 and parents[1] == tip:
+        if len(parents) == 2 and parents[1] == tip and subject.startswith(lead):
             return sha, parents[0]
     return None
 
@@ -621,6 +708,19 @@ def prove(ctx, c, lp, main_sha, sha, at=None):
     return rows, None
 
 
+def pr_list(ctx, cid):
+    """The REST list `gh api` gives for PRs from ade/<cid> (all states, no GraphQL), or None when gh is missing or unreadable."""
+    gh = shutil.which("gh")
+    if not gh:
+        return None
+    r = subprocess.run([gh, "api", f"repos/{{owner}}/{{repo}}/pulls?head={{owner}}:ade/{cid}&state=all"], cwd=ctx.root, capture_output=True, text=True, encoding="utf-8")
+    try:
+        prs = json.loads(r.stdout) if not r.returncode else None
+        return prs if isinstance(prs, list) else None
+    except ValueError:
+        return None
+
+
 def unmerged(ctx, name, c):
     """True when remote trunk, freshly fetched, lacks the card's landed commit (a merged card's branch is gone by design)."""
     if git(ctx.root, "fetch", "-q", name, f"refs/heads/{main(ctx)}", check=False, env=push.QUIET).returncode:
@@ -632,18 +732,24 @@ def unmerged(ctx, name, c):
 
 
 def stacked_above(ctx, name, head, tip):
-    """The name of another fetched remote ade/* branch that contains tip ('' when none): the card is lower in a stack."""
+    """(found, notes): the name of another fetched remote ade/* branch that contains tip ('' when none): the card is lower in a stack.
+    A branch whose card is closed in the records is leftover and skipped; notes name each one skipped."""
     if git(ctx.root, "fetch", "-q", name, "+refs/heads/ade/*:refs/ade-stack/*", check=False, env=push.QUIET).returncode:
-        return ""
+        return "", []
     pre = "refs/ade-stack/"
     refs = git(ctx.root, "for-each-ref", "--format=%(refname)", pre).split()
-    found = ""
+    cards = records.merged(ctx, "card")
+    found, notes = "", []
     for ref in refs:
         if not found and ref != pre + head.removeprefix("ade/") and git(ctx.root, "merge-base", "--is-ancestor", tip, ref, check=False).returncode == 0:
-            found = "ade/" + ref[len(pre):]
+            cid = ref[len(pre):]
+            if cards.get(cid, {}).get("status") == "closed":
+                notes.append(f"ade/{cid} holds it but {cid} is closed; ignored")
+            else:
+                found = "ade/" + cid
     for ref in refs:
         git(ctx.root, "update-ref", "-d", ref, check=False)
-    return found
+    return found, notes
 
 
 def hand_extra(ctx, old, tip, trunk):
@@ -686,20 +792,17 @@ def catch_up_branch(ctx, c):
                 return Result("needs-judgement", f"{head} is not a pure merge of {name}/{main(ctx)} on {old[:10]}: {extra}; nothing was recorded",
                               f"review the extra work, or redo the merge on {old[:10]}, push it, then rerun `ade land {c['id']} --catch-up`")
             records.append(ctx, "card", {"id": c["id"], "status": "landed", "commit": tip, "caught_up_from": old})
-            try:
-                push.push(ctx, trunk=False)
-            except Refusal as r:
-                print(r.render())
-                records.fired(ctx, r, c["id"])
+            _push_records(ctx, c["id"])
             return Result("done", f"{head} already holds {name}/{main(ctx)}; recorded the hand merge: {old[:10]} -> {tip[:10]}")
         return Result("done", f"{head} already holds {name}/{main(ctx)}; nothing to catch up")
-    above = stacked_above(ctx, name, head, tip)
+    above, ignored = stacked_above(ctx, name, head, tip)
     if above:  # a catch-up merge on a lower branch takes it out of the stack, so its PR stops closing with the top one
         return Result("needs-judgement", f"{name}/{above} already contains {head}'s head; catching {head} up would unstack it",
                       f"`ade land {above.removeprefix('ade/')} --catch-up` (catch up the top of the stack)")
     cure = f"merge {name}/{main(ctx)} into {head} by hand, push it, then rerun `ade land {c['id']} --catch-up` to record it"
     with merged_tree(ctx, tip) as wt:
-        if git(wt, "merge", "--no-ff", "-q", "-m", f"catch up with {name}/{main(ctx)}", trunk, check=False).returncode:
+        if git(wt, "merge", "--no-ff", "-q", "-m", msg(ctx, f"catch up with {name}/{main(ctx)}"), trunk, check=False).returncode \
+                and not (settle(ctx, wt) and not git(wt, "commit", "-q", "--no-edit", check=False).returncode):
             return Result("needs-judgement", f"{head} conflicts with {name}/{main(ctx)}; nothing was pushed", cure)
         g = graph.build(wt, ctx.cfg)
         vals = test.values(ctx, wt, trunk)
@@ -710,12 +813,15 @@ def catch_up_branch(ctx, c):
     if sent.returncode:
         return Result("needs-judgement", f"{name} refused {head}; nothing was forced ({sent.stderr.strip()})", cure)
     records.append(ctx, "card", {"id": c["id"], "status": "landed", "commit": new, "caught_up_from": tip})
-    try:
-        push.push(ctx, trunk=False)
-    except Refusal as r:
-        print(r.render())
-        records.fired(ctx, r, c["id"])
-    return Result("done", f"{head} caught up: {tip[:10]} -> {new[:10]}")
+    _push_records(ctx, c["id"])
+    return Result("done", f"{head} caught up: {tip[:10]} -> {new[:10]}" + "".join(f" ({n})" for n in ignored))
+
+
+def still_owed(ctx, c):
+    # What the card's last build row says was owed outside the lane ("(owed outside the lane: X)"), as "; still owed: X".
+    rows = [r for r in records.read(ctx, "journal") if r.get("card") == c["id"] and r.get("stage") == "build"]
+    m = re.search(r"\(owed outside the lane: (.*?)\)(?: \(|$)", rows[-1].get("note") or "") if rows else None
+    return f"; still owed: {m.group(1)}" if m else ""
 
 
 def run(ctx, c, catch=False):
@@ -727,6 +833,8 @@ def run(ctx, c, catch=False):
         if name:  # a landing cut off before its push: the branch is missing on a reachable remote, so ship it now
             r = git(ctx.root, "ls-remote", "--heads", name, f"refs/heads/{branch(c['id'])}", check=False, env=push.QUIET)
             if r.returncode == 0 and not r.stdout.strip() and unmerged(ctx, name, c):
+                if any(isinstance(p, dict) and p.get("merged_at") for p in pr_list(ctx, c["id"]) or []):
+                    return Result("done", "already landed (merged on the remote)")  # a squash merge leaves the commit outside trunk
                 return Result("done", f"{done}; its branch was never pushed{ship(ctx, c, c['commit'])}")
         return Result("done", done)
     lp = lane_path(ctx, c["id"])
@@ -792,6 +900,7 @@ def run(ctx, c, catch=False):
     unrun = [] if flown is None else [v for v in added_verbs(ctx, c) if '["' + v + '"' not in flown]
     found = new_pins(ctx, c, paths)  # a note only: never blocks
     moved, twice = adjusted(ctx, c, lp, paths)  # likewise
+    keys = key_lines(ctx, c)  # likewise
     # One runway: lanes build side by side, but only one lands at a time, so each merge and its check see a main
     # that holds still.
     ctx.state.mkdir(parents=True, exist_ok=True)
@@ -813,7 +922,7 @@ def run(ctx, c, catch=False):
         else:
             main_sha = git(ctx.root, "rev-parse", "HEAD")
             net = budget.net_by_component(ctx, f"{main(ctx)}...{branch(c['id'])}")
-            r = git(ctx.root, "merge", "--no-ff", "-q", "-m", f"land {c['id']}: {c['title']}" + (f"\n\nWhy: {c['why']}" if c.get("why") else ""), branch(c["id"]), check=False)
+            r = git(ctx.root, "merge", "--no-ff", "-q", "-m", msg(ctx, f"land {c['id']}: {c['title']}") + (f"\n\nWhy: {c['why']}" if c.get("why") else ""), branch(c["id"]), check=False)
             if r.returncode and regenerated(ctx, c):  # only the generated graph clashed: render it on the merged tree
                 r = subprocess.CompletedProcess([], 0)
             if r.returncode:
@@ -882,14 +991,21 @@ def run(ctx, c, catch=False):
             print("noted, not blocking: " + "; ".join(f"{p} lacks {' and '.join(m)}" for p, m in noted.items()))
         if out and mode != "off":
             print(f"landed with files outside the card: {', '.join(noted_kinds)}")
+            print("to make such changes wait for a person: list those paths in [land] ask in ade.toml, or fly a card with ade loop CARD --hold-land")
         if flip is False:
             print("noted, not blocking: tests pass without the change")
         for v in unrun:
             print(f"noted, not blocking: verb {v} is flown by no rehearse scenario (`ade rehearse --coverage`)")
         for f, n in found.items():
-            print(f"noted, not blocking: {n} new literal pins in {f}")
+            print(f"noted, not blocking: {n} new literal pins in {f} (a pin is an assert against a number of 100 or more or a list of 3+ items; derive the expected value if it is a count or list that will drift, leave it if it is a true fixed value)")
+        for k in keys:
+            print(f"noted, not blocking: {k} looks like a key")
         for f in twice:
             print(f"noted, not blocking: {f} was adjusted without its code twice; derive its expectation or delete it")
         if reds:
             print(f"carried {reds} red(s) that are red on main too: see `ade card show {RESIDUALS}`")
-        return Result("done", f"landed {sha[:10]}{ship(ctx, c)}")
+        passed = "; proofs passed: " + ", ".join(r["cmd"][:60] for r in proofs) if proofs else ""
+        manifests = [f for f in git(ctx.root, "diff", "--name-only", main_sha, sha).splitlines() if f.rsplit("/", 1)[-1] in MANIFESTS
+                     or re.fullmatch(r"requirements.*\.txt", f.rsplit("/", 1)[-1])]
+        owed = f"; changed {', '.join(manifests)}: the main checkout needs its install run before its own tests use the change" if manifests else ""
+        return Result("done", f"landed {sha[:10]}{passed}{owed}{ship(ctx, c)}{still_owed(ctx, c)}")

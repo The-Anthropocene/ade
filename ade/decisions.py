@@ -12,7 +12,19 @@ from ade.refuse import refuse
 
 
 # the answers each machine-read question (keyed by rec) accepts; any other rec is free text
-FORMS = {"land": ["land", "rework: TEXT", "drop"], "retry": ["retry", "retry: NOTE", "drop"], "accept": ["accept", "retry", "retry: NOTE", "drop"]}
+FORMS = {"land": ["land", "rework: TEXT", "drop"], "retry": ["retry", "retry: NOTE", "drop"], "accept": ["accept", "retry", "retry: NOTE", "drop"],
+         "hooks": ["show", "once", "always"]}
+
+
+def release(q):
+    """The command that releases question q: its first valid form, or TEXT for a free-text question."""
+    f = FORMS.get(q.get("rec"))
+    return f"ade decide --answer {q['id']} {f[0] if f else 'TEXT'}"
+
+
+def form(d):
+    """An answer's first-word form, lowercased without . , : ; (land for 'Land: now', rework for 'rework: TEXT'); "" for none."""
+    return ((d.get("answer") or "").lower().split() or [""])[0].strip(".,:;").split(":")[0]
 
 
 def who():
@@ -23,12 +35,17 @@ def who():
         return "unknown"
 
 
+def agent_answers(ctx):
+    """True when [conduct] answerer is "agent" (unset reads as person)."""
+    return ctx.cfg.get("conduct", {}).get("answerer") == "agent"
+
+
 def park(ctx, text, fields):
     """Record a park question whose text names its own id and who answers ([conduct] answerer; unset reads as person)."""
-    i, agent = records.append(ctx, "decision", {**fields, "text": text}, prefix="d")["id"], ctx.cfg.get("conduct", {}).get("answerer") == "agent"
-    who = (f'the agent watching this project answers it with ade decide --answer {i} "retry: NOTE" when the stop is clear, or asks its person'
+    i, agent = records.append(ctx, "decision", {**fields, "text": text}, prefix="d")["id"], agent_answers(ctx)
+    how = (f'the agent watching this project answers it with ade decide --answer {i} "retry: NOTE" when the stop is clear, or asks its person'
            if agent else f'a person answers: ade decide --answer {i} retry (or "retry: NOTE")')
-    return records.append(ctx, "decision", {"id": i, "card": fields.get("card"), "text": f"{text}; {who}. A NOTE reaches the card's next model.", **({"answerer": "agent"} if agent else {})})
+    return records.append(ctx, "decision", {"id": i, "card": fields.get("card"), "text": f"{text}; {how}. A NOTE reaches the card's next model.", **({"answerer": "agent"} if agent else {})})
 
 
 def first_sentence(text, limit=120):
@@ -66,11 +83,11 @@ def waiting_line(ctx):
     return f"rulings waiting on a person: {len(ws)} ({ids}): ade decide --desk"
 
 
-def when(s):
+def when(s, flag="--by"):
     try:
         return (records.today() + timedelta(days=int(s[:-1]))) if s.endswith("d") else date.fromisoformat(s)
-    except ValueError:
-        refuse("decide.incomplete", f"cannot read deadline {s!r}", "use --by 2026-11-02 or --by 7d")
+    except (ValueError, OverflowError):
+        refuse("decide.incomplete", f"cannot read deadline {s!r}", f"use {flag} 2026-11-02 or {flag} 7d")
 
 
 def state(d, today=None):

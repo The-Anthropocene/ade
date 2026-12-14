@@ -21,9 +21,9 @@ def add(p):
 def run(args, cwd):
     try:
         ctx = config.load(cwd)
-    except Refusal:
+    except Refusal as r:
         if args.line:
-            print("ade: not initialised")
+            print("ade: not initialised" if r.code == "config.missing" else "ade: " + " ".join(r.cause.split()))
             return 0
         raise
     if args.line and not sys.stdin.isatty():

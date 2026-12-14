@@ -75,7 +75,7 @@ def alive(pid, since=None):
 
 
 def _clean(ctx, _arg, _since):
-    # The two `wait` stops land returns: the main checkout off trunk, or with uncommitted changes.
+    # The `wait` stops land returns: the main checkout off trunk, or with uncommitted changes (it also waits on an open question, which this does not check).
     head = git(ctx.root, "rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
     return head == ctx.cfg["git"]["main"] and not git(ctx.root, "status", "--porcelain", "--untracked-files=no")
 

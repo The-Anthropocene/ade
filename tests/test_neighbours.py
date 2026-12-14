@@ -18,6 +18,8 @@ RULES = [
      re.compile(r"pip\s+install(?!.*(--target|venv))")),
     ("write to ~/.claude/settings.json",
      re.compile(r"~/\.claude/settings\.json|home\(\).*\.claude.*settings\.json")),
+    ("network import (the kit opens no connection)",
+     re.compile(r"^\s*(import|from)\s+(urllib|http|socket|ssl|smtplib|ftplib)\b")),
 ]
 
 # Lines that only name a rule: exact (file, substring) pairs.

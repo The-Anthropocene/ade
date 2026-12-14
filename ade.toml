@@ -116,11 +116,16 @@ lines = 400
 # Trial: opposite-engine review where codex is on PATH; elsewhere the same engine reviews and the review_verdict row says why. Assess after 15 opposite-reviewed cards; revert both lines if no value.
 engine = "opposite"
 
-# Reviewer calibration pilot: one good catch and one
-# bad approval from the kit's records. Compare the next 15 reviewed cards with the 15 before; if nil change, remove.
+# Claude effort named per role (Desk q124): medium is Claude Code's documented default for these models, so naming it should change nothing.
+[roles.pilot]
+effort = { claude = "medium" }
+
+[roles.builder]
+effort = { claude = "medium" }
+
+# Reviewer trial (Desk q124): claude effort low for one week from this commit, then keep or revert on cost per landed card and red tests.
 [roles.reviewer]
-system_prompt = "roles/reviewer.examples.md"
-effort = { codex = "medium" }
+effort = { claude = "low", codex = "medium" }
 
 # Every machine lands through a pull request (c1108): a fresh clone
 # that lacks a local edit would otherwise push main directly, as c1104 did on 20 Nov.

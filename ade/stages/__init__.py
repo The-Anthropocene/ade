@@ -81,6 +81,9 @@ def moved(ctx, c):
 _NAME = re.compile(r"`([^`\s]+)`|\b([A-Za-z_][A-Za-z0-9_]*)\(\)|\b([a-z]+[A-Z][A-Za-z0-9]*|[a-z0-9]+_[a-z0-9_]+)\b")
 
 
+_PATHLIKE = re.compile(r"[\w./-]*(?:/|\.\w)[\w./-]*")  # a token holding a / or a file extension
+
+
 def premise(ctx, c, root):
     """The card's code-like names that none of its existing files contain. A card is a person's sentence; this is
     the cheap check that it still describes the code (a real port's first card named a function that was not there)."""
@@ -89,7 +92,11 @@ def premise(ctx, c, root):
     if not files or len(files) < len(plain):  # a missing plain path may be the new file the names belong to
         return []
     text = "".join(host.read(f, errors="replace") for f in files)
-    names = {next(g for g in m.groups() if g) for m in _NAME.finditer(f"{c['title']} {c['done']}")}
+    words = f"{c['title']} {c['done']}"
+    spans = [m.span() for m in _PATHLIKE.finditer(words)]
+    # A bare name inside a path (test_fx in tests/test_fx.py) is the file's, not a code name.
+    names = {next(g for g in m.groups() if g) for m in _NAME.finditer(words)
+             if m.group(3) is None or not any(a <= m.start(3) < b for a, b in spans)}
     return sorted(n for n in names if n not in text and "/" not in n and "." not in n)
 
 
@@ -102,7 +109,7 @@ def cached(ctx, rtype, c, tree, result):
 
 
 def touched(ctx, c):
-    return git(lane_path(ctx, c["id"]), "diff", "--name-only", f"{main(ctx)}...HEAD").splitlines()
+    return git(lane_path(ctx, c["id"]), "diff", "--name-only", "--no-renames", f"{main(ctx)}...HEAD").splitlines()
 
 
 def row_line(row):

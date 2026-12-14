@@ -7,6 +7,8 @@ from ade import budget, config, decisions as decide, graph, host, install, recor
 from ade.gitx import git
 from ade.refuse import refuse
 
+CHARS_PER_TOKEN = 2.5  # Claude measured 1.5-1.9x len//4; one count for briefs and handover
+
 
 def add(p):
     p.add_argument("--role", default="pilot")
@@ -16,11 +18,20 @@ def netline(net):
     return " ".join(f"{k} {v:+d}" for k, v in net.items()) or "no line changes"
 
 
+def prior_work(ctx, c, journal):
+    """Information only: a card with no journal rows whose branch origin/ade/cN exists was begun elsewhere (journal rows are not durable)."""
+    if c["status"] != "open" or any(r["card"] == c["id"] for r in journal):
+        return ""
+    r = git(ctx.root, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/ade/{c['id']}", check=False)
+    return f"previous work found on origin/ade/{c['id']}, inspect before rebuilding" if r.returncode == 0 else ""
+
+
 def next_command(ctx, c, journal):
     rows = [r for r in journal if r["card"] == c["id"]]
     if rows and rows[-1].get("outcome") in ("wait", "needs-judgement"):
         return rows[-1]["next"]
-    return f"ade loop {c['id']}"
+    note = prior_work(ctx, c, journal)
+    return f"ade loop {c['id']}" + (f" ({note})" if note else "")
 
 
 def flying_lines(ctx):
@@ -62,7 +73,7 @@ def decision_lines(ctx):
                                    (rest, budget_ // 4, short, "path-bound rulings and answered questions")):
         used = 0
         for i, d in enumerate(group):
-            used += len(fmt(d)) // 4 + 1
+            used += int(len(fmt(d)) / CHARS_PER_TOKEN) + 1
             if used > room:
                 out.append(f"- {len(group) - i} more {what}: `ade decide --list`, one in full with `ade decide --show ID`")
                 break
@@ -70,35 +81,40 @@ def decision_lines(ctx):
     return out
 
 
-def text(ctx, name):
-    """The role's working context as one block of markdown; the SessionStart hook injects the same text."""
+def text(ctx, name, lane=False):
+    """The role's working context as one block of markdown; the SessionStart hook injects the same text.
+    lane=True (a lane's start hook) keeps only the lane's own card and the rulings; the card prompt carries the rest."""
     role = ctx.cfg["roles"].get(name)
     if role is None:
         refuse("handover.refused", f"no role {name} in ade.toml", f"use one of: {', '.join(ctx.cfg['roles'])}")
     cards, journal = records.merged(ctx, "card"), records.read(ctx, "journal")
-    out = [f"# ADE handover: {name}", "", install.READ_SKILL, "", role["what"], ""]
-    stand = [d for d in records.merged(ctx, "decision").values() if d.get("standing") and decide.state(d) == "ruling"]
+    out = [f"# ADE handover: {name}", ""] + ([] if lane else [install.READ_SKILL, ""]) + [role["what"], ""]
+    own = git(ctx.root, "rev-parse", "--abbrev-ref", "HEAD").strip().removeprefix("ade/") if lane else None
+    stand = [d for d in decide.live(ctx) if d.get("standing")]
     if stand:
         out += ["## Standing"] + [f"- {d['id']} {d['text']}" for d in stand] + [""]
     voice = ctx.root / "roles" / f"{name}.voice.md"
     if voice.is_file():
         out += ["## Voice", host.read(voice).strip(), ""]
     out += ["## Open cards"]
-    for c in (c for c in cards.values() if c["status"] == "open"):
+    for c in (c for c in cards.values() if c["status"] == "open" and (not lane or c["id"] == own)):
         last = next((r for r in reversed(journal) if r["card"] == c["id"]), None)
         state = stages.row_line(last) if last else "not started"
         out += [f"- {c['id']} {c['title']} [{', '.join(c['paths'])}] done: {c['done']}",
                 f"  state: {state}; next: `{next_command(ctx, c, journal)}`"]
     if name == "pilot":
         out += ["", "## Flying the board", *flying_lines(ctx)]
-    out += ["", "## Questions waiting on a person"] + [f"- {decide.line(d)}" for d in decide.queue(ctx)]
+    if not lane:
+        out += ["", "## Questions waiting on a person"] + [f"- {decide.line(d)}" for d in decide.queue(ctx)]
     if name == "pilot" and (w := decide.waiting_line(ctx)):
         out += [w]
     out += ["", "## Decisions"] + decision_lines(ctx)
     if name == "pilot":
         files = set(git(ctx.root, "ls-files").splitlines())
-        out += [f"- {d['id']} matches no file: retire?" for d in records.merged(ctx, "decision").values()
-                if decide.state(d) == "ruling" and d["paths"] and not any(config.matches(f, d["paths"]) for f in files)]
+        out += [f"- {d['id']} matches no file: retire?" for d in decide.live(ctx)
+                if d["paths"] and not any(config.matches(f, d["paths"]) for f in files)]
+    if lane:
+        return "\n".join(out)
     out += ["", "## Recent landings"] + [f"- {o['card']} {o['commit'][:10]} net {netline(o['net'])}"
                                          for o in records.read(ctx, "outcome")[-10:]]
     g = graph.load(ctx.root, ctx.cfg)
@@ -107,7 +123,7 @@ def text(ctx, name):
         out += ["", f"## Graph ({len(g['files'])} files; each edit is briefed from it)"]
         out += [f"- {n}: {((g['files'].get(n) or {}).get('header') or {}).get('what', '')} ({len(v)} callers)" for n, v in hubs]
     out += ["", "## Configuring ADE", "Settings live in ade.toml; unset ones take the kit default; find any with `ade config WORD`. "
-            "ade.toml is protected: you may run `ade parts set` (and `ade setup`); name any other key to the person, who changes it and reruns `ade init`."]
+            + install.PROTECTED]
     if not budget.off(ctx):
         out += ["", "## Budgets", budget.render(budget.measure(ctx))]
     return "\n".join(out)
@@ -116,7 +132,7 @@ def text(ctx, name):
 def run(args, cwd):
     ctx = config.load(cwd)
     body = text(ctx, args.role)
-    tokens, limit = len(body) // 4, ctx.cfg["budgets"]["handover_tokens"]
+    tokens, limit = int(len(body) / CHARS_PER_TOKEN), ctx.cfg["budgets"]["handover_tokens"]
     print(body + f"\n\n~{tokens} tokens (budget {limit})")
     if tokens > limit:
         refuse("handover.refused", f"the {args.role} handover is ~{tokens} tokens, over {limit}",

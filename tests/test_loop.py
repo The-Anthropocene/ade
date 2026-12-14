@@ -45,17 +45,17 @@ class LoopTest(FixtureCase):
             records.append(ctx, "card", {"id": cid, "title": "gone", "paths": [], "done": "x", "status": st})
         self.assertNotIn("- c9001 ", handover.text(ctx, "pilot"))
         self.assertNotIn("- c9002 ", handover.text(ctx, "pilot"))
-        base = len(handover.text(ctx, "builder")) // 4
+        base = int(len(handover.text(ctx, "builder")) / handover.CHARS_PER_TOKEN)
         for i in range(400):
             paths = [] if i % 10 == 0 else [f"app/m{i}/*"]
             records.append(ctx, "decision", {"text": f"Ruling {i} first. Then a long second sentence " * 3,
                                              "paths": paths, "kind": "ruling"}, prefix="d")
         rows = records.merged(ctx, "decision").values()
-        full = sum(len(f"- {decisions.line(d)}\n") for d in rows if not d["paths"]) // 4
+        full = int(sum(len(f"- {decisions.line(d)}\n") for d in rows if not d["paths"]) / handover.CHARS_PER_TOKEN)
         # Room for the board, the path-free rulings and the bound rulings' quarter; too little for every bound one.
         ctx.cfg["budgets"]["handover_tokens"] = 2 * (base + full)
         body = handover.text(ctx, "builder")
-        self.assertLessEqual(len(body) // 4, ctx.cfg["budgets"]["handover_tokens"])
+        self.assertLessEqual(int(len(body) / handover.CHARS_PER_TOKEN), ctx.cfg["budgets"]["handover_tokens"])
         for d in rows:
             if not d["paths"]:
                 self.assertIn(d["text"], body)
@@ -67,19 +67,24 @@ class LoopTest(FixtureCase):
         calc = self.repo / "app/calc.py"
         calc.write_text(calc.read_text() + "# local edit\n")  # a path the lane changes: landing waits
         # Guards the --json contract an outer loop reads: a stop ends with one JSON object (card, stage, outcome,
-        # next), and a stop for judgement adds the open question with its recommendation, default and deadline.
-        self.ade("decide", "--ask", "which?", "--rec", "A", "--default", "A", "--by", "7d")
+        # next), and a stop adds the card's own open question with its recommendation, default and deadline.
+        self.ade("decide", "--ask", "which?", "--card", cid, "--rec", "A", "--default", "A", "--by", "7d")
         code, out = self.ade("loop", cid, "--json")
         row = json.loads(out.strip().splitlines()[-1])
         self.assertEqual(code, 3, out)
         self.assertLessEqual({"card", "stage", "outcome", "next"}, row.keys())
         self.assertEqual(row["card"], cid)
+        self.assertEqual(row.get("question"), "which?", out)
         full = json.loads(loop.stop_line(config.load(str(self.repo)), cid, "land", "needs-judgement", "x"))
         self.assertLessEqual({"question", "recommendation", "default", "deadline"}, full.keys())
+        self.assertNotIn("question", json.loads(loop.stop_line(config.load(str(self.repo)), "c999", "land", "wait", "x")))
         code, out = self.ade("loop", cid)
         self.assertEqual(code, 3, out)
         self.assertIn("next:", out)
         self.assertEqual(self.records("journal")[-1]["outcome"], "wait")
+        # The card's own open question also holds the landing, so answer it before the clean run.
+        q = next(d for d in self.records("decision") if d.get("card") == cid)
+        self.ade("decide", "--answer", q["id"], "A")
         self.git("checkout", "app/calc.py")
         code, out = self.ade("loop", cid)
         self.assertEqual(code, 0, out)

@@ -1,10 +1,23 @@
-# ade
+# Atlas ADE
 
-A small agentic meta-harness, so that your usage goes on building.
+The meta-harness for your agentic workflows. It makes long-horizon programming with agents work.
 
-For anyone already building a real project with an agent who keeps hitting usage limits and losing context.
+People discover coding agents, become dramatically more productive, start running several, encounter coordination problems, build their own machinery, and eventually find themselves maintaining that machinery. Atlas ADE makes it work: agents run in parallel, landings queue one at a time, and the project holds together over weeks instead of drifting.
 
-Atlas ADE drives Claude Code, Codex, OpenCode, Pi, Grok Build or Antigravity through one loop per card (lane, build, review, test, land), keeps a generated graph of your code, and records what every card cost.
+What's inside:
+
+- a scripted, deterministic conductor that wakes an agent only for the work that needs one;
+- a git worktree per card, with landings queued one at a time and undone if main goes red;
+- a review on every card, and opposite-engine review: Codex reviews what Claude Code built and Claude Code reviews what Codex built, so agents don't mark their own homework;
+- tests picked from a generated code graph, so each change runs the tests it reaches;
+- hooks on every agent call: secrets protected, shells guarded, a briefing before the first edit of a file, and just-in-time graph notes delivered to even your grepiest agent;
+- tool output shrunk: long output is kept whole in a local SQLite store and the agent gets only its head, tail and errors, with a handle to the rest;
+- rulings: a decision made once is recorded and put in front of every agent that works on the files it governs;
+- facts don't live in chat: records, rulings, generated handovers and briefs live in the repository, so a new session starts from what is known instead of re-deriving it;
+- usage per card and per engine, a cockpit, and crashed lanes caught and named;
+- one setup across Claude Code, Codex, OpenCode, Pi, Grok Build and Antigravity, on the sign-in you already have.
+
+Needs git, Python 3.11 (or uv) and one of those engines signed in.
 
 ![You ask in Claude Code; your pilot cards it and flies it to landed with ade](https://raw.githubusercontent.com/The-Anthropocene/ade/main/demo.gif)
 
@@ -28,6 +41,8 @@ Atlas ADE drives Claude Code, Codex, OpenCode, Pi, Grok Build or Antigravity thr
 ```sh
 uv tool install atlas-ade    # or: pipx install atlas-ade
 ```
+
+No uv yet? `curl -LsSf https://astral.sh/uv/install.sh | sh` (macOS and Linux), then open a new terminal. Windows and the release folders: [Install](https://atlas-ade.dev/docs/install/).
 
 ```sh
 ade init            # in an empty folder: writes a starter card, c1
@@ -56,13 +71,20 @@ ADE runs each vendor's own unmodified CLI under your login. It never reads or st
 
 ## Where this came from
 
-ADE was built in private first, by Connor Roberts at Practice Atlas Ltd, using ADE itself. Public history starts here, and each release lands as one public commit.
+We built the big version first: about 400,000 lines of tooling, most of it machinery guarding the work, about 1,400 ways to refuse it, and only about one commit in ten touching the product. It fought itself until progress stalled under its own weight. Atlas ADE is what we built from its embers: the few pieces that really kept agents building, cut down and made to work together.
+
+It was built in private first, by Connor Roberts at Practice Atlas Ltd, using ADE itself. Public history starts here, and each release lands as one public commit.
+
+The full story of the cut: [I tore down my 400k line agent setup and rebuilt it](https://www.reddit.com/r/ClaudeCode/comments/1y7n8lv/) (r/ClaudeCode, 28 Nov 2026).
 
 ## More
 
-- Any issues? [Open an issue on GitHub](https://github.com/The-Anthropocene/ade/issues), or email support@atlas-ade.dev.
+- Any issues? [Open an issue on GitHub][issues], or email support@atlas-ade.dev.
 - Work with me: I can set ADE up in your repo, port your existing agent workflow onto it, or work contract days on agent tooling. Email support@atlas-ade.dev.
 - Docs: https://atlas-ade.dev/docs/ (install, quickstart, the verbs)
 - How the loop works: [ARCHITECTURE.md](https://github.com/The-Anthropocene/ade/blob/main/ARCHITECTURE.md)
 - Contributing: [CONTRIBUTING.md](https://github.com/The-Anthropocene/ade/blob/main/CONTRIBUTING.md)
-- Licence: MIT, see [LICENSE](https://github.com/The-Anthropocene/ade/blob/main/LICENSE). The Atlas ADE name and logo are not part of the licence.
+- Licence: MIT, see [LICENSE][licence]. The Atlas ADE name and logo are not part of the licence.
+
+[issues]: https://github.com/The-Anthropocene/ade/issues
+[licence]: https://github.com/The-Anthropocene/ade/blob/main/LICENSE

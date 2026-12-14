@@ -7,10 +7,10 @@ import os
 import subprocess
 import sys
 
-from ade import budget, decisions, graph, host, install, providers, records
+from ade import budget, decisions, graph, host, install, providers, q, records
 from ade.config import matches
-from ade.gitx import git
-from ade.stages import Result, land, lane_path, main, premise
+from ade.gitx import git, msg
+from ade.stages import Result, branch, land, lane, lane_path, main, premise, test
 
 
 def _feed(ctx):
@@ -57,19 +57,38 @@ def owed_evidence(answer):
 _told = []  # the stale-trunk-skill line prints once per run
 
 
-def regenerate(ctx, lp):
+def commit(ctx, c, lp, message):
+    """Commit the lane. A repo pre-commit hook may fix files and refuse: stage what it changed and commit once more.
+    None when committed; else a needs-judgement Result carrying the hook's whole output through q."""
+    r = git(lp, "commit", "-q", "-m", message, check=False)
+    if r.returncode and git(lp, "status", "--porcelain", "--ignore-submodules=untracked", check=False).stdout.strip():
+        git(lp, "add", "-A")
+        r = git(lp, "commit", "-q", "-m", message, check=False)
+    if not r.returncode:
+        return None
+    out = (r.stdout + r.stderr).strip() or f"git commit exited {r.returncode} with no output"
+    last = out.splitlines()[-1][:200]
+    return Result("needs-judgement", f"git commit was refused in the lane (the repo's hook?): {last} [{q.store(ctx, out, 'git commit', r.returncode, c['id'])}: `ade q show` it for all]",
+                  f"fix what the hook names in {lp}, commit, then `ade loop {c['id']}`")
+
+
+def regenerate(ctx, lp, untracked=True, paths=()):
     """Rewrite the lane's graph, and each generated skill copy init rendered there (a verb's help change would
     otherwise leave it stale). A lane of the kit renders both with its own ade, so a card that changes the graph code
     or a verb's help ships files that code agrees with; any other lane uses the running one, and leaves a skill copy
-    alone when trunk's differs from it (trunk's is from another kit: only a person's `ade init` fixes that)."""
+    alone when trunk's differs from it (trunk's is from another kit: only a person's `ade init` fixes that).
+    untracked=False lists tracked files only (land, in the person's checkout, must not record their WIP in the graph).
+    paths: the card's globs; the untracked files matching them stay listed (land will commit them).
+    Returns the paths written, relative to lp, so a caller stages exactly those."""
+    written = [ctx.cfg["graph"]["out"]]
     skills = [lp / x for x in (install.SKILL, install.SKILL_CODEX) if (lp / x).is_file()]
     own = (lp / "ade" / "cli.py").is_file()
-    if own and (lp / graph.ROUTE).is_file():
-        subprocess.run([sys.executable, str(lp / "bin" / "ade"), "graph"], cwd=lp, check=True, capture_output=True, text=True)
+    if untracked and own and (lp / graph.ROUTE).is_file():
+        subprocess.run([sys.executable, str(lp / "bin" / "ade"), "graph", "--tracked", *[x for p in paths for x in ("--keep", p)]], cwd=lp, check=True, capture_output=True, text=True)
     else:
-        host.write(lp / ctx.cfg["graph"]["out"], graph.render(graph.build(lp, ctx.cfg)))
+        host.write(lp / ctx.cfg["graph"]["out"], graph.render(graph.build(lp, ctx.cfg, untracked=False, also=graph.own_new(lp, paths) if untracked else ())))
     if not skills:
-        return
+        return written
     if own:
         code = "import sys; from ade import install; sys.stdout.write(install.skill())"
         text = subprocess.run([sys.executable, "-c", code], cwd=lp, check=True, capture_output=True, text=True,
@@ -84,6 +103,8 @@ def regenerate(ctx, lp):
                 _told.append(1)
             continue
         host.write(skill, text)
+        written.append(str(skill.relative_to(lp)))
+    return written
 
 
 def project_rules(ctx, role, files, card=None):
@@ -92,7 +113,7 @@ def project_rules(ctx, role, files, card=None):
     [budgets] rulings of them; past that one line says how many more govern: a role that never runs the handover still
     works under the project's contract."""
     voice = ctx.root / providers.role_cfg(ctx, role, card).get("voice", f"roles/{role}.voice.md")
-    live = [d for d in records.merged(ctx, "decision").values() if decisions.state(d) == "ruling"]
+    live = decisions.live(ctx)
     rules = [d for d in live if d.get("standing")][::-1] + [
         d for d in reversed(live) if not d.get("standing") and any(matches(f, d["paths"]) for f in files)]
     cap = ctx.cfg["budgets"]["rulings"]
@@ -105,6 +126,29 @@ def rework(ctx, c):
     """The card's newest land question when a person answered it 'rework: TEXT' and the lane is not yet rebuilt."""
     qs = [d for d in records.merged(ctx, "decision").values() if d.get("card") == c["id"] and d.get("rec") == "land"]
     return qs[-1] if qs and land.rework_note(qs[-1]) is not None and not qs[-1].get("reworked") else None
+
+
+def hooks_gate(ctx, c):
+    """Before the lane's first paid builder call: a stop when the engine's hooks are not present and trusted, with
+    one question (show | once | always). 'show' prints the trust cure and asks again; 'once' flies this card unhooked;
+    'always' is the person's own [guards] unhooked = "allow" in ade.toml, which no agent writes."""
+    mine = [d for d in records.merged(ctx, "decision").values() if d.get("card") == c["id"] and d.get("rec") == "hooks"]
+    cure = None if ctx.cfg["guards"].get("unhooked") == "allow" else providers.hook_gap(ctx, providers.engine(ctx, "builder", card=c))
+    once = next((d for d in mine if decisions.form(d) == "once"), None)
+    if not cure or once:
+        for d in mine:  # the gate passes: no hooks question stays open to hold land
+            if "answer" not in d:
+                records.append(ctx, "decision", {"id": d["id"], "answer": "closed: the hooks gate passes", "answered": records.today().isoformat()})
+        return None, once["id"] if cure and once else None
+    q = next((d for d in mine if "answer" not in d), None)
+    if q is None:
+        if mine and decisions.form(mine[-1]) == "always":
+            cure = 'set [guards] unhooked = "allow" in ade.toml yourself (agents never write it), then rerun the card\n' + cure
+        print(cure)  # the first stop already shows the cure
+        q = records.append(ctx, "decision", {"text": f"{c['id']}: {providers.engine(ctx, 'builder', card=c)}'s hooks are not present and trusted, so its lane would run without ADE's guards",
+                                             "kind": "question", "rec": "hooks", "paths": [], "default": "", "deadline": records.today().isoformat(),
+                                             "card": c["id"]}, prefix="d")
+    return Result("wait", q["text"], f"ade decide --answer {q['id']} show (print the cure) | once (fly this card unhooked) | always (you set [guards] unhooked = \"allow\" in ade.toml)"), None
 
 
 def run(ctx, c):
@@ -122,8 +166,7 @@ def run(ctx, c):
               f"use MET only when you changed no file, and if you edited anything, end with {DONE}.\n"
               f"If the done line asks for evidence this lane cannot produce (a screenshot, a browser walk, a run on "
               f"another machine or a command you may not run), write one line \"OWED: <what>\" before your last line.\n"
-              f"Land checks that every code file you add or change has {_feed(ctx)}; add it in this change, "
-              f"then run `ade graph`.\n{TESTS}\nRun tests, builds and anything long as `ade q run -- <command>`.\n"
+              f"Land checks that every code file you add or change has {_feed(ctx)}; add it in this change.\n{TESTS}\nRun tests, builds and anything long as `ade q run -- <command>`.\n"
               f"When the card's done line is met, end your answer with a last line: {DONE}\n"
               f"DONE means the card's edits are made: the driver regenerates the graph and the test stage runs the "
               f"tests, so a command you may not run is no reason to withhold {DONE} (say which in your answer).")
@@ -140,37 +183,65 @@ def run(ctx, c):
         prompt += (f"\nCheck the card first: its files do not yet contain {', '.join(missing)}. Fine if the card adds "
                    f"them; if it means existing code, its premise is wrong, so make the nearest change that meets its "
                    f"intent and say plainly what differed.")
+    dirty = bool(git(lp, "status", "--porcelain").strip())
+    if dirty:  # an earlier attempt left edits uncommitted: say so, and record the retry in the stage's outcome
+        prompt += "\nThe lane holds uncommitted edits from an earlier attempt: read them and finish the card."
+    retry = " (retry on earlier edits)" if dirty else ""
     tracked = git(lp, "ls-files").splitlines()
     prompt += project_rules(ctx, "builder", c["paths"] + [f for f in tracked if matches(f, c["paths"])], c)
+    stop, once = hooks_gate(ctx, c)
+    if stop:
+        return stop
+    unhooked = f", unhooked by your answer {once}" if once else ""
     answer = providers.call(ctx, "builder", prompt, lp, c)
-    if providers.UNHOOKED.get(c["id"]) == "opencode":  # no guard ran in that lane, so nothing it did may advance (the others only warn)
-        return Result("needs-judgement", providers.unhooked(c["id"]).lstrip("; "), f"fix that, then `ade loop {c['id']}`")
+    # A builder that committed despite the instructions has built: commits ahead of trunk count as changes (none were there before).
+    committed = rw is None and int(git(lp, "rev-list", "--count", f"{main(ctx)}..HEAD", check=False).stdout.strip() or 0) > 0
     evidence = None if rw else met_evidence(answer)  # a built lane is never closed as met at base
-    if evidence is not None and not git(lp, "status", "--porcelain"):
-        records.append(ctx, "card", {"id": c["id"], "status": "closed", "closed_why": f"met at base: {evidence}",
+    if evidence is not None and not committed and not git(lp, "status", "--porcelain", "--ignore-submodules=untracked"):
+        why = f"met at base: {evidence}"
+        proofs = c.get("proofs") or []
+        for cmd in proofs:  # the builder's word alone is not proof: run each in the lane (the base tree) first
+            try:
+                code, _ = test._run(ctx, test.split(cmd), lp)
+            except (OSError, ValueError):
+                code = 127
+            if code:
+                return Result("needs-judgement", f"the builder says the done line is already met, but the proof `{cmd}` exits {code} at base",
+                              f"fix the card or its proof, then `ade loop {c['id']}`")
+        if proofs:
+            why += f"; proofs passed: {', '.join(proofs)}"
+        records.append(ctx, "card", {"id": c["id"], "status": "closed", "closed_why": why,
                                      "closed_by": decisions.who(), "closed_at": records.today().isoformat()})
+        lane.unshare(ctx, lp)  # the lane holds no commits: drop it so status stops listing it and a recurring card starts fresh
+        git(ctx.root, "worktree", "remove", "--force", str(lp), check=False)
+        git(ctx.root, "branch", "-q", "-D", branch(c["id"]), check=False)
         return Result("done", "closed: done line already met")
     # A builder cut off part-way (turn limit, lost session) leaves a half-built tree; it must not reach review.
     met = met_evidence(answer)  # MET after editing is a DONE claim: the lane has changes, so it advances
     if not said_done(answer) and met is None:
-        return Result("needs-judgement", "the builder did not say DONE",
+        return Result("needs-judgement", f"the builder did not say DONE{retry}",
                       f"finish the card in {lp}, then `ade loop {c['id']}`")
-    if not git(lp, "status", "--porcelain"):
+    if not committed and not git(lp, "status", "--porcelain", "--ignore-submodules=untracked"):
         return Result("needs-judgement", "the builder changed nothing",
                       f"edit in {lp} (or reword the card), then `ade loop {c['id']}`")
     # The graph is derived, so the driver regenerates it rather than stopping when a builder forgot `ade graph`.
     if (lp / ctx.cfg["graph"]["out"]).is_file():
         try:
-            regenerate(ctx, lp)
+            regenerate(ctx, lp, paths=c["paths"])
         except subprocess.CalledProcessError as e:  # the lane's own code broke the graph: say why, not a traceback
             lines = (e.stderr or "").strip().splitlines()
             return Result("needs-judgement", f"the lane's `ade graph` failed: {lines[-1] if lines else f'exit {e.returncode}'}",
                           f"fix the lane, then `ade loop {c['id']}`")
     git(lp, "add", "-A")
-    git(lp, "commit", "-q", "-m", f"{c['id']}: {c['title']}")
-    if rw:  # providers.call marked it delivered: the next loop reads it built, and land asks again
+    dirty_now = git(lp, "status", "--porcelain", "--ignore-submodules=untracked").strip()  # a builder that committed everything leaves nothing to commit
+    stop = commit(ctx, c, lp, msg(ctx, f"{c['id']}: {c['title']}")) if dirty_now else None
+    if stop:
+        return stop
+    if rw:  # delivered now that its build is committed: the next loop reads it built, and land asks again
+        records.append(ctx, "decision", {"id": rw["id"], "reworked": records.today().isoformat()})
         return Result("advance", f"rework: {land.rework_note(rw)}")
     note = f" (builder ended MET: {met})" if met is not None and not said_done(answer) else ""
     owed = owed_evidence(answer)
     note += f" (owed outside the lane: {owed})" if owed else ""
-    return Result("advance", f"built with {providers.engine(ctx, 'builder', card=c)}{note}{providers.unhooked(c['id'])}")
+    note += " (the builder committed its own work)" if committed else ""
+    return Result("advance", f"built with {providers.engine(ctx, 'builder', card=c)}{unhooked}{note}{retry}{providers.backgrounded(c['id'])}")

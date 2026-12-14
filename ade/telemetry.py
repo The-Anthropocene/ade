@@ -1,12 +1,13 @@
 # id: ade.telemetry
 # what: local-only usage: parse each provider call's own report, week meters against the share, OpenTelemetry-shaped export
 # cmd: -
-# reads: provider stdout, .ade/records.jsonl usage rows, the per-user ade/meters.jsonl and lanes.jsonl (and an older $ADE_WORK/meters.jsonl), ade.toml [usage], ade/meter.json (or [usage] meter_model), codex's own session files (rate_limits only)
+# reads: provider stdout, `grok usage <session>` (Grok's own count), .ade/records.jsonl usage rows, the per-user ade/meters.jsonl and lanes.jsonl (and an older $ADE_WORK/meters.jsonl), ade.toml [usage], ade/meter.json (or [usage] meter_model), codex's own session files (rate_limits only)
 # writes: the per-user ade/meters.jsonl and lanes.jsonl (time, length, provider, repo name) in the machine config folder (one meter file per machine, whatever ADE_WORK is), .ade/telemetry/{traces,metrics}.json (both stay local); share rows in .ade/records.jsonl (a yes/no per provider, the one meter fact pushed with ade-records)
 import contextlib
 import hashlib
 import json
 import os
+import subprocess
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
@@ -82,11 +83,16 @@ def parse(stdout):
         for node in (obj, obj.get("item"), obj.get("part")):  # the model the provider says it served (claude's init event)
             if isinstance(node, dict) and isinstance(node.get("model"), str) and node["model"]:
                 fields["served_model"] = node["model"]
+        if isinstance(obj.get("claude_code_version"), str) and obj["claude_code_version"]:  # claude's init event names its CLI version
+            fields["engine_version"] = obj["claude_code_version"]
         mu = obj.get("modelUsage")
         if isinstance(mu, dict) and isinstance(obj.get("text"), str):  # grok: one reply, the answer in top-level text
             text = obj["text"]
             if len(mu) == 1:
                 fields["served_model"] = next(iter(mu))
+            sid = obj.get("sessionId") or obj.get("session_id")
+            if isinstance(sid, str) and sid:
+                fields["session"] = sid  # `grok usage <session>` is the call's own count
         if "conversation_id" in obj and isinstance(obj.get("status"), str):  # agy: one reply; anything but SUCCESS, or an empty answer (a denied tool), is a failed call
             text = obj["response"] if isinstance(obj.get("response"), str) else ""
             if obj["status"] != "SUCCESS" or not text.strip():
@@ -122,6 +128,8 @@ def parse(stdout):
                                 for k, w in uw.items() if isinstance(w, dict) and isinstance(w.get("utilization"), (int, float))}
     for kind, names in NAMES.items():  # the first name a provider reports wins, so the update runs last-to-first
         fields.update({kind: usage[n] for n in reversed(names) if isinstance(usage.get(n), int)})
+    if isinstance(usage.get("cached_input_tokens"), int) and isinstance(fields.get("tokens_in"), int):
+        fields["tokens_in"] -= usage["cached_input_tokens"]  # codex counts cached tokens inside input; stored apart, so sums do not count them twice
     cc = usage.get("cache_creation")  # claude: the part of cache_write billed at the 1-hour rate
     fields["cache_write_1h"] = cc.get("ephemeral_1h_input_tokens") if isinstance(cc, dict) else None
     if steps:  # opencode and Pi report each step or turn on its own: the call's total is their sum; input excludes cache
@@ -132,6 +140,28 @@ def parse(stdout):
         if all(isinstance(s.get("cost"), (int, float)) for s in steps):
             fields["cost"] = round(sum(s["cost"] for s in steps), 6)
     return text, {k: v for k, v in fields.items() if v is not None}
+
+
+def grok_usage(session, env=None, cwd=None):
+    """(fields, limits) from `grok usage <session>`: JSON session.*Tokens, costUsdTicks at 1e10 per USD, and a rate_limits
+    block if it reports one. ({}, None) when grok is absent, fails or prints no session: nothing is guessed."""
+    try:
+        r = subprocess.run(["grok", "usage", session], capture_output=True, text=True, timeout=30, env=env, cwd=cwd)
+        obj = json.loads(r.stdout)
+        s = obj.get("session")
+    except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
+        return {}, None
+    if not isinstance(s, dict):
+        return {}, None
+    ti, cr = s.get("inputTokens"), s.get("cachedReadTokens")
+    if isinstance(ti, (int, float)) and isinstance(cr, (int, float)):
+        ti -= cr  # Grok's inputTokens already include cached reads
+    # turnCount counts prompts, not turns: turns stay as the normal reply recorded them
+    f = {"tokens_in": ti, "tokens_out": s.get("outputTokens"), "cache_read": cr,
+         "cache_write": s.get("cacheCreationTokens"), "reasoning": s.get("reasoningTokens"),
+         "cost": s["costUsdTicks"] / 1e10 if isinstance(s.get("costUsdTicks"), (int, float)) else None}
+    limits = next((n["rate_limits"] for n in _walk(obj) if isinstance(n, dict) and isinstance(n.get("rate_limits"), dict)), None)
+    return {k: v for k, v in f.items() if isinstance(v, (int, float))}, limits
 
 
 def _model(ctx):
@@ -217,9 +247,15 @@ def _meter_file():
     return firstrun.config_dir() / "meters.jsonl"  # an account's week is the same in every repo and lane folder: one file per machine
 
 
-def readings(ctx):
-    """Every meter reading this machine has kept, oldest first; rows an older kit wrote into this repo's records or a lane folder too."""
-    out, old = list(records.read(ctx, "meter", archive=True)), Path(os.environ.get("ADE_WORK") or "~/.ade-work").expanduser() / "meters.jsonl"
+def _deep(since):
+    """True when a window starting at `since` (None: all time) reaches into the archive of rows older than 30 days."""
+    return since is None or since < datetime.now(timezone.utc) - timedelta(days=30)
+
+
+def readings(ctx, since=None):
+    """Every meter reading this machine has kept, oldest first; rows an older kit wrote into this repo's records or a lane folder too.
+    The records archive is read only when `since` is unset or reaches back past 30 days."""
+    out, old = list(records.read(ctx, "meter", archive=_deep(since))), Path(os.environ.get("ADE_WORK") or "~/.ade-work").expanduser() / "meters.jsonl"
     for p in {_meter_file(), old}:
         for line in (host.read(p, errors="replace").splitlines() if p.is_file() else []):
             with contextlib.suppress(ValueError):  # a line cut short by a crash is skipped, never fatal
@@ -241,7 +277,7 @@ def _keep(row, p=None, key="seen"):
                         keep.append(line + "\n")
                 except (ValueError, KeyError, TypeError):
                     pass
-            host.write(p, "".join(keep))
+            records._swap(p, "".join(keep))
         with host.opentext(p, "a") as f:
             f.write(json.dumps(row) + "\n")
     return row
@@ -259,7 +295,7 @@ def note(ctx, provider, src, limits, seen=None, session=None, cost=None):
         row.update({"session": str(session), "session_cost": cost})
     for kind, (used, resets) in w.items():
         row.update({kind: used, f"{kind}_resets": resets})
-    last = next((r for r in reversed(readings(ctx)) if r["provider"] == provider), None)
+    last = next((r for r in reversed(readings(ctx, datetime.now(timezone.utc) - timedelta(days=7))) if r["provider"] == provider), None)
     if last and last["seen"] >= row["seen"]:
         return None  # an older reading never replaces a newer one
     same = last and all(last.get(k) == v for k, v in row.items() if k != "seen")
@@ -273,11 +309,21 @@ def codex_limits():
     """The newest rate_limits Codex wrote to its own session files, with when it wrote them; (None, None) if none.
     Free: no model call and no credentials. Only the rate_limits block of a token_count event is read."""
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
-    files = sorted(home.glob("*/*/*/rollout-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:3]
-    for f in files:
-        with open(f, "rb") as fh:
-            fh.seek(max(0, f.stat().st_size - 2_000_000))
-            lines = fh.read().decode("utf-8", "replace").splitlines()
+    stats = []
+    for p in home.glob("*/*/*/rollout-*.jsonl"):
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        stats.append((st.st_mtime, st.st_size, p))
+    stats.sort(key=lambda t: t[0], reverse=True)
+    for mtime, size, f in stats[:3]:
+        try:
+            with open(f, "rb") as fh:
+                fh.seek(max(0, size - 2_000_000))
+                lines = fh.read().decode("utf-8", "replace").splitlines()
+        except OSError:
+            continue
         for line in reversed(lines):
             if '"token_count"' not in line or '"rate_limits"' not in line:
                 continue
@@ -287,7 +333,7 @@ def codex_limits():
                 continue
             p = obj.get("payload") or {}
             if obj.get("type") == "event_msg" and p.get("type") == "token_count" and isinstance(p.get("rate_limits"), dict):
-                seen = _when(obj.get("timestamp")) or datetime.fromtimestamp(f.stat().st_mtime, timezone.utc)
+                seen = _when(obj.get("timestamp")) or datetime.fromtimestamp(mtime, timezone.utc)
                 return p["rate_limits"], seen
     return None, None
 
@@ -304,7 +350,9 @@ def _reading(ctx, provider, now=None):
         limits, seen = codex_limits()
         if limits:
             note(ctx, "codex", "codex sessions", limits, seen)
-    rows = [r for r in readings(ctx) if r["provider"] == provider and "week" in r]
+    rows = [r for r in readings(ctx, now - timedelta(days=7)) if r["provider"] == provider and "week" in r]
+    if not rows:  # none this week: look further back, so an older reading still reads "stale"
+        rows = [r for r in readings(ctx) if r["provider"] == provider and "week" in r]
     if not rows:
         old = [r for r in records.read(ctx, "usage", archive=True) if r.get("provider") == provider and "week_used" in r]
         rows = [{"seen": r["at"], "week": r["week_used"], "week_resets": r.get("week_resets")} for r in old[-1:]]
@@ -349,14 +397,14 @@ def flag(ctx, provider, over, until):
     return records.append(ctx, "share", {"provider": provider, "over": over, "until": until})
 
 
-def headless(ctx, provider):
+def headless(ctx, provider, since=None):
     """Each headless call's share of the week, inferred from the meter: the jump between two readings, less the
     interactive sessions' dollars, split by amount and by how much of each overlapping call ran inside the window
     (an average, so not exact). A jump across a reset is skipped; readings are whole percents (about one point each way).
     Returns [{"card", "stage", "at", "points", "exact"}], points as a fraction of the week."""
-    rows = [r for r in readings(ctx) if r["provider"] == provider and "week" in r]
+    rows = [r for r in readings(ctx, since) if r["provider"] == provider and "week" in r]
     calls = [(u, _at(u) - timedelta(seconds=u.get("wall_s", 0)), _at(u))
-             for u in records.read(ctx, "usage", archive=True) if u.get("provider") == provider]
+             for u in records.read(ctx, "usage", archive=_deep(since)) if u.get("provider") == provider]
     spent, est = {}, {}  # each interactive session's dollars as of the reading in hand
 
     def take(r):
@@ -395,11 +443,11 @@ def headless(ctx, provider):
     return list(est.values())
 
 
-def totals(ctx, since=None):
-    """Per card and per provider sums of tokens, cost, calls and wall time, optionally since a datetime."""
+def totals(ctx, since=None, until=None):
+    """Per card and per provider sums of tokens, cost, calls and wall time, optionally since a datetime and up to until (inclusive)."""
     by_card, by_provider = {}, {}
-    for r in records.read(ctx, "usage", archive=True):
-        if since and _at(r) < since:
+    for r in records.read(ctx, "usage", archive=_deep(since)):
+        if (since and _at(r) < since) or (until and _at(r) > until):
             continue
         for key, bucket in ((r["card"], by_card), (r["provider"], by_provider)):
             t = bucket.setdefault(key, {"calls": 0, "cost": 0.0, "wall_s": 0.0, **dict.fromkeys(KINDS, 0)})
@@ -412,7 +460,7 @@ def totals(ctx, since=None):
 def shares(ctx, since=None):
     """Per card and per provider, the summed points() of Claude usage rows (a share of the week); only claude has a meter model."""
     by_card, by_provider, m = {}, {}, None
-    for r in records.read(ctx, "usage", archive=True):
+    for r in records.read(ctx, "usage", archive=_deep(since)):
         if r["provider"] != "claude" or (since and _at(r) < since):
             continue
         m = m or _model(ctx)  # once per call, not once per row

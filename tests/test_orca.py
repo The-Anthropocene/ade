@@ -182,3 +182,6 @@ class OrcaTest(FixtureCase):
         records.append(ctx, "journal", {"card": "c1", "stage": "build", "outcome": "advance", "note": "x"})
         records.append(ctx, "journal", {"card": "c1", "stage": "review", "outcome": "retry", "note": "x"})
         self.assertEqual(cockpit.strips(ctx), ["c1 Fly  ✓ lane  ✓ build  ✗ review  ■ test  ○ land"])
+        # A re-run counts from its own lane row: the last run's ✗ does not show.
+        records.append(ctx, "journal", {"card": "c1", "stage": "lane", "outcome": "advance", "note": "x"})
+        self.assertEqual(cockpit.strips(ctx), ["c1 Fly  ✓ lane  ■ build  ○ review  ○ test  ○ land"])

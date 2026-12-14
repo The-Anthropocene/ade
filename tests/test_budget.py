@@ -64,7 +64,7 @@ class BudgetTest(FixtureCase):
         self.assertRegex(out, r"(?m)^lane.dirty +1 fired +1 on cards")
 
     def test_rule_7_names_a_code_that_fired_on_two_cards_that_landed_anyway(self):
-        # Guards charter rule 7: a code on two landed-anyway cards is named; one on a single card is not.
+        # Guards the repeat-refusal line: a code on two landed-anyway cards is named; one on a single card is not.
         self.install()
         ctx = config.load(str(self.repo))
         for _ in range(3):  # many firings on one landed card still count as one card
@@ -76,9 +76,9 @@ class BudgetTest(FixtureCase):
         code, out = self.ade("budget", "--refusals")
         self.assertEqual(code, 0, out)
         self.assertRegex(out, r"(?m)^lane.stale +3 fired +3 on cards")  # landed after, so the old count would name it
-        self.assertNotIn("rule 7: lane.stale", out)
-        self.assertIn("rule 7: lane.dirty fired on 2 cards", out)
-        self.assertNotIn("rule 7: card.unknown", out)
+        self.assertNotIn("lane.stale stopped", out)
+        self.assertIn("lane.dirty stopped 2 cards that landed anyway", out)
+        self.assertNotIn("card.unknown stopped", out)
 
     def test_a_red_test_writes_a_row_and_two_untouched_reds_are_named(self):
         # Guards the two-strike contract: each red test gets a row (card, test, touched yes/no), and

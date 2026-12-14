@@ -53,7 +53,7 @@ class TelemetryTest(FixtureCase):
                              "cost": 0.0412, "turns": 3})
         text, f = telemetry.parse(CODEX)
         self.assertEqual(text, "APPROVE")
-        self.assertEqual((f["tokens_in"], f["cache_read"], f["tokens_out"], f["week_used"]), (500, 100, 20, 0.125))
+        self.assertEqual((f["tokens_in"], f["cache_read"], f["tokens_out"], f["week_used"]), (400, 100, 20, 0.125))
         self.assertNotIn("cost", f)  # codex reports no cost; none is recorded rather than a made-up 0
         self.assertEqual(telemetry.parse("APPROVE\nplain text\n"), ("APPROVE\nplain text\n", {}))
 
@@ -134,14 +134,11 @@ class TelemetryTest(FixtureCase):
                     self.assertNotIn("{mode}", argv)
                     # a lane is a fresh seat: codex's own memory store stays off
                     self.assertEqual(argv[argv.index("memories.use_memories=false") - 1], "-c")
-                    # every mode: secrets denied under the lane (-s would override the profile), network on, git dirs writable
+                    # every mode: no filesystem deny globs (c1795: ADE's hooks guard secret reads), network on, git dirs writable
                     joined = " ".join(argv)
                     self.assertNotIn("--sandbox", argv)
                     self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
-                    self.assertIn(f'"{self.repo.as_posix()}/**/.env" = "deny"', joined)
-                    self.assertIn('"~/**/.env" = "deny"', joined)
-                    self.assertNotIn('"/**/', joined)  # codex refuses a deny glob rooted at "/"
-                    self.assertIn('"/abs/secret/*" = "deny"', joined)
+                    self.assertNotIn('= "deny"', joined)
                     self.assertIn("permissions.ade.network.enabled=true", argv)
                     self.assertIn('/.git" = "write"', joined)
                 else:

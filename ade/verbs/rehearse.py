@@ -71,6 +71,11 @@ LIMITS = ("# id: app.limits\n# what: the limits, read from their data file\n# cm
 CLASH = {"app/__init__.py": "", "app/limits.py": LIMITS, "data/limits.json": '{"max": 5}\n', "tests/__init__.py": "",
          "tests/test_limits.py": "import unittest\n\nfrom app import limits\n\n\nclass T(unittest.TestCase):\n"
                                  "    def test_load(self):\n        self.assertIn('max', limits.load())\n"}
+NODE = {"package.json": '{"name": "calc", "scripts": {"test": "node --test"}}\n',
+        "calc.js": "// calc: the one module\nexports.add = (a, b) => a + b;\n",
+        "calc.test.js": "const test = require('node:test');\nconst assert = require('node:assert');\n"
+                        "const { add } = require('./calc');\n\ntest('add', () => assert.strictEqual(add(2, 3), 5));\n",
+        "README.md": "# existing\n"}
 STRICT = ("\n\ndef strict():\n    d = load()\n    if set(d) != {'max'}:\n        raise ValueError(d)\n    return d\n",
           "\n    def test_strict(self):\n        limits.strict()\n")
 
@@ -95,7 +100,7 @@ def _question(repo):
 
 def _built(repo, edits):
     """Each card built off the same main on its own branch, as lanes in the air would be."""
-    env = {**os.environ, "ADE_PROVIDER": "fake"}
+    env = {**os.environ, **_SCRATCH, "ADE_PROVIDER": "fake"}
     for card, files in edits.items():
         wt = repo.parent / f"{repo.name}-{card}"
         _git(repo, env, "worktree", "add", "-q", "-b", f"ade/{card}", str(wt), "main")
@@ -116,7 +121,7 @@ def _parallel(repo):
 def _cut_off(repo):
     """c1 and c2 built; c1's landing is cut off right after its merge (the merge commit, no records), as land's own is."""
     _built(repo, {"c1": {"a.txt": "a\n"}, "c2": {"b.txt": "b\n"}})
-    _git(repo, os.environ, "merge", "--no-ff", "-q", "-m", "land c1: a", "ade/c1")
+    _git(repo, {**os.environ, **_SCRATCH}, "merge", "--no-ff", "-q", "-m", "land c1: a", "ade/c1")
 
 
 def _resumed(repo, env):
@@ -131,14 +136,14 @@ def _meet(repo):
     """Card c3 built off main, then main moves the same line: the lane's branch now conflicts with trunk."""
     _built(repo, {"c3": {"README.md": "# lane\n"}})
     (repo / "README.md").write_text("# trunk\n", encoding="utf-8")
-    _git(repo, {**os.environ, "ADE_PROVIDER": "fake"}, "commit", "-qam", "trunk moved")
+    _git(repo, {**os.environ, **_SCRATCH, "ADE_PROVIDER": "fake"}, "commit", "-qam", "trunk moved")
 
 
 def _redo(repo):
     # The cure for a conflict: the lane starts again from trunk (its work is the fake's one line), then flies.
     out = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=repo, capture_output=True, text=True).stdout
     lane = next(l.split(" ", 1)[1] for l in out.splitlines() if l.startswith("worktree ") and l.endswith("/c3"))
-    _git(Path(lane), os.environ, "reset", "-q", "--hard", "main")
+    _git(Path(lane), {**os.environ, **_SCRATCH}, "reset", "-q", "--hard", "main")
 
 
 def _main_green(repo, env):
@@ -195,7 +200,13 @@ SCENARIOS = {
                                                      ["card", "add", "add a fresh module", "--path", "fresh.py", "--done", "it exists"], ["loop", "c2"]]},
     "newcomer-git-init-first": {"start": "python", "steps": [["loop", "c1"]], "before": lambda repo, env: _git(repo, env, "init", "-q", "-b", "master")},
     "newcomer-typescript": {"start": "typescript", "needs": "node", "steps": [["loop", "c1"]]},
-    "install-existing": {"steps": [["init"], "commit", ["card", "add", "note add", "--path", "calc.py", "--done", "noted"],
+    "port-node": {"files": NODE, "needs": "node", "steps": [{"argv": ["init"], "says": "npm test -- {tests}"}, "commit",
+                                                            ["card", "add", "note add", "--path", "calc.js", "--done", "noted"], ["loop", "c1"]]},
+    "install-existing": {"steps": [["init"], "commit", {"argv": [], "says": "next: ade card add"},
+                                   ["card", "add", "note add", "--path", "calc.py", "--done", "noted"],
+                                   {"argv": [], "says": "next: ade loop c1 ("},  # home names the open card's loop
+                                   ["card", "edit", "c1", "--done", "noted twice"],
+                                   {"argv": ["card", "show", "c1"], "says": "noted twice"},
                                    {"argv": ["loop", "c1"], "says": "not pushed (a rehearsal"},
                                    {"argv": ["watch", "--once", "c1"], "says": "landed"},
                                    {"argv": ["land", "c1"], "says": "already landed"},
@@ -213,6 +224,12 @@ SCENARIOS = {
                                    {"argv": ["hook", "brief"], "says": "d1: keep calc pure", "stdin": lambda r: _event(r, "Edit", {"file_path": str(r / "calc.py")})},
                                    {"argv": ["hook", "brief"], "says": "edit.protected", "stdin": lambda r: _event(r, "Edit", {"file_path": str(r / "ade.toml")})},
                                    {"argv": ["hook", "grep"], "says": "ade graph notes", "stdin": lambda r: _event(r, "Grep", {"pattern": "add"}, "calc.py:1:def add")},
+                                   # A shell heredoc writes a new file and edits calc.py (briefed above): only the new one is briefed.
+                                   {"argv": ["hook", "grep"], "says": "shellnote.py", "lacks": ("d1: keep calc pure",),
+                                    "stdin": lambda r: (_write({"shellnote.py": "X = 1\n"})(r), (r / "calc.py").open("a").write("\n# x\n"),
+                                                        _event(r, "Bash", {"command": "cat > shellnote.py <<EOF"}))[2]},
+                                   {"argv": ["hook", "bash"], "says": '"decision": "deny"', "stdin": lambda r: json.dumps(
+                                       {"cwd": str(r), "conversationId": "rehearsal", "toolCall": {"name": "run_command", "args": {"CommandLine": "cat .env"}}})},
                                    {"argv": ["config", "fork"], "says": "fork"}, ["q", "list"]]},
     "prose-only-review-none": {"steps": [["init"], "commit",
                                          ["card", "add", "reword", "--path", "README.md", "--done", "reworded"],
@@ -231,7 +248,7 @@ SCENARIOS = {
                     "expect": _one_parent},
     # Bring your own engine: a provider table and a script that answers in plain text; ADE_PROVIDER is cleared for
     # the loop alone, so the roles' own provider decides.
-    "own-engine": {"steps": [["init"], _own_engine, "commit", ["card", "add", "note add", "--path", "calc.py", "--done", "noted"],
+    "own-engine": {"steps": [["init"], _own_engine, _swap('band = "terminal"', 'band = "off"'), "commit", ["card", "add", "note add", "--path", "calc.py", "--done", "noted"],
                              {"argv": ["loop", "c1"], "env": lambda repo: {"ADE_PROVIDER": ""}, "says": "built with own"}]},
     # Every part off, one set step per part, built from the catalogue so a new part joins by itself.
     "parts-off": {"steps": [["init"], *[["parts", "set", f"{p}=off", "--why", "rehearsal"] for p in sorted(_parts.catalogue())], "commit",
@@ -260,12 +277,18 @@ SCENARIOS = {
                         ["card", "add", "touch the agents file", "--path", "AGENTS.md", "--done", "x"],
                         {"argv": ["loop", "c1"], "says": "guard.protected"},
                         ["card", "close", "c1", "--why", "a person owns that file"],
-                        ["card", "add", "note add", "--path", "calc.py", "--done", "noted", "--proof", "test -f proved.txt"],
+                        {"argv": ["card", "list"], "says": "closed"},
+                        ["card", "add", "note add", "--path", "calc.py", "--done", "noted", "--proof", "{python} -c \"import os,sys; sys.exit(not os.path.exists('proved.txt'))\""],
                         {"argv": ["loop", "c2"], "says": "proof"}, _write({"proved.txt": "ok\n"}), "commit",
-                        ["loop", "c2"],
+                        {"argv": ["loop", "c2"], "says": "landed"},
                         ["card", "add", "reword", "--path", "README.md", "--done", "reworded"], _meet,
                         {"argv": ["loop", "c3"], "says": "merge conflict"}, _redo,
-                        ["loop", "c3"]], "allow": {3}},  # 3: a loop that stops for a person
+                        {"argv": ["loop", "c3"], "says": "landed"},
+                        # A closed card that would otherwise land must not be flown by conduct.
+                        ["card", "add", "closed note", "--path", "calc.py", "--done", "noted"],
+                        ["card", "close", "c4", "--why", "no longer wanted"],
+                        {"argv": ["card", "show", "c4"], "says": "no longer wanted"},
+                        {"argv": ["conduct", "c4"], "lacks": ["c4 landed", "$ ade loop c4"]}], "allow": {3}},  # 3: a loop that stops for a person
     # A landing cut off after its merge, another card landing, then the first resumed: main keeps both, one merge each.
     "resume": {"steps": [["init"], "commit", ["card", "add", "a", "--path", "a.txt", "--done", "x"],
                          ["card", "add", "b", "--path", "b.txt", "--done", "x"], _cut_off, ["loop", "c2"],
@@ -278,17 +301,18 @@ SCENARIOS = {
     "foreign-repo": {"steps": [_foreign, ["init"], "commit",
                                ["card", "add", "touch one module", "--path", "pkg3/mod3.py", "--done", "touched"],
                                {"argv": ["loop", "c1"], "lacks": ["docs/testing.md", "rehearse --coverage", "site/docs/"]}]},
-    "hold-land": {"allow": {3}, "steps": [["init"], "commit", ["card", "add", "note add", "--path", "calc.py", "--done", "noted"],
+    "hold-land": {"allow": {3}, "steps": [["init"], _swap('answerer = "person"', 'answerer = "agent"'), "commit", ["card", "add", "note add", "--path", "calc.py", "--done", "noted"],
                                           {"argv": ["loop", "c1", "--hold-land"], "says": "held by --hold-land"},
                                           ["card", "list", "--free"], ["decide", "--rulings"],
                                           {"argv": ["config", "--probe", "--guards"], "says": "blocked"},
                                           {"argv": lambda repo: ["decide", "--answer", _question(repo), "land"],
-                                           "env": lambda repo: {"CLAUDECODE": "", "CLAUDE_CODE_SESSION_ID": ""}},  # a person's answer
+                                           "env": lambda repo: {"CODEX_THREAD_ID": "rehearse"}},  # an agent's answer, marked explicitly so isatty and the caller's markers do not decide
                                           ["loop", "c1"],
                                           {"argv": lambda repo: ["wait", "answered", _question(repo), "--bound", "5s"], "says": "met"},
                                           {"argv": ["telemetry", "export"], "says": "nothing was sent anywhere"}]},
     # A drafted card waits on its accept question, flies once that is answered, and lands untouched.
     "draft": {"steps": [["init"], "commit", ["card", "draft", "note something"],
+                        {"argv": [], "says": "next: ade decide ("},  # every open card waits on a question: home still names a step
                         {"argv": ["conduct"], "says": "nothing open"},
                         {"argv": lambda repo: ["decide", "--answer", _question(repo), "retry: HINT"]},
                         ["conduct"], ["card", "draft", "note another"],
@@ -318,12 +342,19 @@ def add(p):
     p.add_argument("--keep", action="store_true", help="keep the scenario folders and print where they are")
 
 
+_SCRATCH = {}  # the scratch git config (identity, no machine config), for setup steps that build their own env
+
+
 def _env(base):
     gitcfg = base / "gitconfig"
     gitcfg.write_text("[user]\n\tname = ADE Rehearsal\n\temail = rehearse@example.invalid\n"
                       "[init]\n\tdefaultBranch = main\n", encoding="utf-8")
-    # The fake provider for every role, lanes inside the run folder, and no git config of the machine's.
-    return {**os.environ, "ADE_PROVIDER": "fake", "ADE_WORK": str(base / "work"), "GIT_CONFIG_GLOBAL": str(gitcfg),
+    # The fake provider for every role, lanes inside the run folder, and no git config or defaults of the machine's.
+    home = {k: str(base / "home" / k.lower()) for k in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA")}
+    for d in home.values():
+        Path(d).mkdir(parents=True, exist_ok=True)
+    _SCRATCH.update(GIT_CONFIG_GLOBAL=str(gitcfg), GIT_CONFIG_NOSYSTEM="1")
+    return {**os.environ, **home, "ADE_PROVIDER": "fake", "ADE_WORK": str(base / "work"), "GIT_CONFIG_GLOBAL": str(gitcfg),
             "GIT_CONFIG_NOSYSTEM": "1", "PYTHONPATH": os.pathsep.join(filter(None, [str(KIT), os.environ.get("PYTHONPATH")])),
             "ORCA_CLI_COMMAND": "ade-rehearsal-no-orca"}
 
@@ -359,7 +390,7 @@ def scenario(name, spec, base, env):
     if spec.get("start"):
         steps = [["init", "--starter", spec["start"]], *steps]
     else:
-        for rel, text in EXISTING.items():
+        for rel, text in spec.get("files", EXISTING).items():
             (repo / rel).write_text(text, encoding="utf-8")
         _git(repo, env, "init", "-q", "-b", "main")
         _git(repo, env, "add", "-A")

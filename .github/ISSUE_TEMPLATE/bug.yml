@@ -21,6 +21,8 @@ body:
         - Codex
         - OpenCode
         - Pi
+        - Grok Build
+        - Antigravity CLI
     validations:
       required: true
   - type: dropdown

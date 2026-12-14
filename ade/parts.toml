@@ -36,7 +36,7 @@ leans-on = ["graph"]
 
 [conductor]
 group = "loop"
-what = "`ade conduct`: route each stop of the loop without a person"
+what = "`ade conduct`: fly several cards and send each stop to the [conduct] answerer (a person by default)"
 keys = ["conduct.wakes", "conduct.wait"]
 files = []
 needs = ["review"]

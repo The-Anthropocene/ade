@@ -1,17 +1,20 @@
 # id: ade.verbs.conduct
-# what: walk the board through `ade loop` until no open card is left untried, one card at a time or several whose reach the graph keeps apart; route every stop by ade/route.toml, wake a model only where the route says wake. Pilots: run it as a background task the harness tracks and reports the finish of (Claude Code's background Bash, or the equivalent in Codex, OpenCode and Pi), never a detached `&`, nohup or setsid shell, whose finish wakes nobody, and keep working: the flight band (Claude Code) or the cockpit terminal shows each stage, and the background task's own finish is the one wake; safe because each lane builds in its own worktree and branch, tests run in a detached checkout, and land waits only if the main checkout has uncommitted edits to the very paths the card changes or if the main checkout is not on the trunk branch, so do not edit a flying card's paths and keep the main checkout on trunk
-# cmd: ade conduct [CARD ...] [--lanes N] [--follow [--rounds N]] [--check] [--model ROLE=ENGINE:MODEL] [--effort ROLE=LEVEL] [--json]
-# reads: ade/route.toml, .ade/records.jsonl, usage meters
+# what: walk the board through `ade loop` until no open card is left untried, one card at a time or several whose reach the graph keeps apart; route every stop by ade/route.toml, wake a model only where the route says wake. Pilots: run it as a background task the harness tracks and reports the finish of (Claude Code's background Bash, or the equivalent in any other engine), never a detached `&`, nohup or setsid shell, whose finish wakes nobody, and keep working: the flight band (Claude Code) or the cockpit terminal shows each stage, and the background task's own finish is the one wake; safe because each lane builds in its own worktree and branch, tests run in a detached checkout, and land waits on the main checkout only if it has uncommitted edits to the very paths the card changes or is not on the trunk branch (and on an open question about the card), so do not edit a flying card's paths and keep the main checkout on trunk
+# cmd: ade conduct [CARD ...] [--lanes N] [--follow [--rounds N]] [--check] [--theirs] [--model ROLE=ENGINE:MODEL] [--effort ROLE=LEVEL] [--json]
+# reads: ade/route.toml, .ade/records.jsonl, .ade/lanes/CARD.lock, usage meters
 # writes: .ade/seen and .ade/sessions files older than 30 days (removed), .ade/records.jsonl (hold rows for parked cards, a journal row per stop it retried; the loop writes the rest), lanes and main through ade loop
 import contextlib
+import json
 import os
 import re
 import shlex
+import shutil
+import subprocess
 import time
 from datetime import timedelta
 
 from ade import cli, config, decisions, graph, display, parts, providers, records, route, stages, telemetry, wait
-from ade.gitx import git
+from ade.gitx import git, msg
 from ade.refuse import Refusal, refuse
 from ade.verbs import loop, session, telemetry as flights
 
@@ -80,10 +83,9 @@ def holding(ctx, c):
     """The question waiting() holds the card on, or None: the newest land question until answered land or rework, else the card's newest question while open."""
     qs = [d for d in records.merged(ctx, "decision").values() if d.get("card") == c["id"]]
     lq = [d for d in qs if d.get("rec") == "land"][-1:]  # the newest land question: only 'land' or 'rework: TEXT' passes it
-    if lq and not (lq[0].get("answer", "").lower().startswith("land") or stages.land.rework_note(lq[0]) is not None):
+    if lq and not (decisions.form(lq[0]) == "land" or stages.land.rework_note(lq[0]) is not None):
         return lq[0]  # open, or answered anything else (a bare 'rework', 'retry'): the card stays down
-    qs = lq or qs  # the land wait's park is moot once a person said land or rework
-    return qs[-1] if qs and decisions.state(qs[-1]) == "open" else None  # any answer, or the default applying, releases the card
+    return qs[-1] if qs and decisions.state(qs[-1]) == "open" else None  # a park filed after a land/rework answer holds; any answer, or the default applying, releases the card
 
 
 def waiting(ctx, c):
@@ -109,8 +111,9 @@ def _wake(ctx, c, stop, role):
     providers.call(ctx, role, prompt, lp if lp.is_dir() else ctx.root, c)
     if lp.is_dir() and c.get("paths"):
         # A lane runs without git for the pilot, so commit its fix for the rerun; only the card's paths.
-        # Tracked changes only, named by diff: a card path git does not know yet would fail add -u.
+        # Named by diff plus untracked files, so a new file inside the card's paths is committed too.
         changed = git(lp, "diff", "--name-only", "HEAD", "--", *c["paths"]).splitlines()
+        changed += git(lp, "ls-files", "--others", "--exclude-standard", "--", *c["paths"]).splitlines()
         out = ctx.cfg["graph"]["out"]
         if changed and (lp / out).is_file():
             # The rerun's build stage says "already built", so the fix's new edges reach the graph only here.
@@ -118,7 +121,10 @@ def _wake(ctx, c, stop, role):
             changed = sorted(set(changed) | set(git(lp, "diff", "--name-only", "HEAD", "--", out).splitlines()))
         if changed:
             git(lp, "add", "--", *changed)
-            git(lp, "commit", "-q", "-m", f"{c['id']}: pilot fix after {stop['stage']} stop", "--", *changed)
+            # Mid-merge with trunk git refuses a pathspec commit; the next land concludes the merge.
+            if (lp / git(lp, "rev-parse", "--git-path", "MERGE_HEAD").strip()).exists():
+                return None, None
+            git(lp, "commit", "-q", "-m", msg(ctx, f"{c['id']}: pilot fix after {stop['stage']} stop"), "--", *changed)
     return None, None
 
 
@@ -137,13 +143,20 @@ def flying(ctx):
                 _ENDED.add(key)
             continue
         out.update(a for a in s["argv"][1:] if re.fullmatch(r"c\d+", a))  # card ids only; the session running this is not another flight
+    for p in (ctx.state / "lanes").glob("*.lock"):  # a plain `ade loop` writes no session row, only its lane lock
+        try:
+            pid, since = json.loads(p.read_text() or "null") or (0, None)
+        except ValueError:
+            continue
+        if pid and pid != os.getpid() and wait.alive(pid, since):
+            out.add(p.stem)
     return out
 
 
 def free(ctx, cards, busy, why=None):
     """The open cards that can fly now: in board order, skipping any whose reach meets a card in `busy`, and each
     card picked also counts as busy for the ones after it. A dict `why` gets each skipped card's first clash:
-    (the card it meets, the folder mark the clash came through or None)."""
+    (the card it meets, the folder mark the clash came through or None, the files in both reaches sorted)."""
     g = graph.load(ctx.root, ctx.cfg) or {"files": {}, "callers": {}, "tests": {}}
     prose, every = ctx.cfg["rigour"]["no_review"], records.merged(ctx, "card")
     taken = [(b, graph.reach(g, every[b]["paths"], prose)) for b in busy if b in every]
@@ -158,7 +171,7 @@ def free(ctx, cards, busy, why=None):
             taken.append((c["id"], r))
         elif why is not None:
             b, t = hit
-            why[c["id"]] = (b, next((d for d in sorted(r | t) if d.endswith("/") and graph.clash({d}, t if d in r else r)), None))
+            why[c["id"]] = (b, next((d for d in sorted(r | t) if d.endswith("/") and graph.clash({d}, t if d in r else r)), None), sorted(r & t))
     return out
 
 
@@ -196,10 +209,17 @@ def _again(ctx, c, tried):
     return bool(_answers(ctx, c["id"]) - _ANSWERED.get(c["id"], set()))
 
 
+def away(ctx, c):
+    """Why the card must fly on another machine (a role's engine for it has a [providers] cmd not on PATH here), or None."""
+    gone = next(((r, e) for r in ctx.cfg["roles"] if (cmd := ctx.cfg.get("providers", {}).get(e := providers.engine(ctx, r, None, c), {}).get("cmd"))
+                 and not shutil.which(cmd[0])), None)
+    return gone and f"its {gone[0]} runs on {gone[1]}, not on PATH here; a machine with {gone[1]} flies it"
+
+
 def lanes(ctx, ids, n, tried=None):
     """Keep up to n cards flying, each as its own detached `ade conduct CARD` session; when one ends, pick again.
     Each card is tried once per run, so the run ends when nothing is flying and nothing untried is free."""
-    tried, refused, told = set() if tried is None else tried, set(), set()
+    tried, refused, told, left = set() if tried is None else tried, set(), set(), {}
     every = records.merged(ctx, "card")
     named = {i: every[i]["title"] for i in ids or () if i in every}  # a landing can renumber an open card mid-run
     air, beat = {}, time.time()
@@ -216,15 +236,22 @@ def lanes(ctx, ids, n, tried=None):
         ids = list(named) if named else ids
         board = [every[i] for i in ids if i in every] if ids else list(every.values())
         board = [c for c in board if c["status"] not in ("landed", "closed") and (ids or not waiting(ctx, c))]  # one named by hand flies regardless
+        for c in board:  # a card for another machine holds no clashing card behind it: drop it before free()
+            if c["id"] not in tried and (why := away(ctx, c)):
+                tried.add(c["id"])
+                left[c["id"]] = why
+                print(f"left {c['id']}: {why}")
+        board = [c for c in board if c["id"] not in left]
         _reap()
         up = flying(ctx)
         blocked = {}
         picked = free(ctx, [c for c in board if c["id"] not in tried or _again(ctx, c, tried)], up, blocked)[:max(0, n - len(up))]
-        for i, (a, folder) in blocked.items():
+        for i, (a, folder, both) in blocked.items():
             if i not in told:
                 told.add(i)
                 print(f"waits {i}: its paths meet {a}'s, so it flies after {a} lands"
-                      + (f"; {'the whole repo' if folder == '/' else folder} stands for a file not written yet or code the graph has no edges for" if folder else ""))
+                      + (f"; {'the whole repo' if folder == '/' else folder} stands for a file not written yet or code the graph has no edges for" if folder
+                         else f"; through {both[0]}" + (f" +{len(both) - 1} more" if len(both) > 1 else "") if both else ""))
         for c in picked:
             tried.add(c["id"])
             _ANSWERED[c["id"]] = _answers(ctx, c["id"])
@@ -249,6 +276,8 @@ def lanes(ctx, ids, n, tried=None):
                 print(f"flying {i}: {(now - air[i]) / 60:.0f} min in the air, log last grew {idle:.0f} min ago" + (" (quiet)" if idle > 20 else ""))
         time.sleep(2)
     done = {i: c["status"] if c["status"] in ("landed", "closed") else "parked" for i, c in records.merged(ctx, "card").items() if i in tried}
+    for i in left:
+        done[i] = "left"
     for i, v in done.items():
         if v == "parked" and (why := crash(ctx, i)):
             done[i] = "crashed"
@@ -272,7 +301,7 @@ def _end(ctx, done):
         if v == "landed" and land and "not pushed (see above)" in land.get("note", ""):
             done[k] = "landed, not pushed"
     print("conducted: " + (", ".join(f"{k} {v}" + (f" (retried: {said[k]})" * bool(said[k])) for k, v in done.items()) or "nothing open"))
-    return 0 if all(v.startswith(("landed", "closed")) for v in done.values()) else 3
+    return 0 if all(v.startswith(("landed", "closed", "left")) for v in done.values()) else 3
 
 
 def conduct(ctx, c, rt):
@@ -280,7 +309,10 @@ def conduct(ctx, c, rt):
     wakes, last, line = 0, None, rt["start"]["run"]
     while True:
         before = len(records.read(ctx, "journal"))
-        _run(ctx, line, c)
+        code = _run(ctx, line, c)
+        if code == 2 and _stop(ctx, c, before) is None:  # the loop refused before any stage (a lane in use): the card is busy, not stuck
+            print(f"not flown {c['id']}: the loop refused")
+            return "refused"
         if (now := _now(ctx, c)) is None:  # gone from its id and carried by no other: write nothing
             print(f"lost {c['id']}: renumbered mid-run and not found again")
             return "parked"
@@ -299,14 +331,28 @@ def conduct(ctx, c, rt):
             return _park(ctx, c, stop, f"the same stop twice, after {row['then']}")
         last, line = key, row["run"]
         if row["then"] == "wait":
-            code = None if waiting(ctx, c) else wait.until(ctx, row["wait"], None, ctx.cfg["conduct"]["wait"], c["id"] if stop["stage"] in ("build", "review") else None)
+            if waiting(ctx, c):  # an open question already holds the card: a park question on top would wait a day past its answer
+                q = holding(ctx, c)["id"]
+                records.append(ctx, "hold", {"session": "conduct", "card": c["id"], "waits_on": q, "kind": "person"})
+                print(f"held {c['id']}: waits on {q}")
+                return "parked"
+            code = wait.until(ctx, row["wait"], None, ctx.cfg["conduct"]["wait"], c["id"] if stop["stage"] in ("build", "review") else None)
             if code != wait.MET:
-                return _park(ctx, c, stop, "a question is open, and time clears no question" if code is None else f"waited {ctx.cfg['conduct']['wait']} on {row['wait']} (exit {code})")
+                return _park(ctx, c, stop, f"waited {ctx.cfg['conduct']['wait']} on {row['wait']} (exit {code})")
         elif row["then"] == "wake":
             if wakes >= ctx.cfg["conduct"]["wakes"]:
                 return _park(ctx, c, stop, f"woke a model {wakes} times for this card already")
             wakes += 1
-            why, eve = _wake(ctx, c, stop, row["role"])
+            try:
+                why, eve = _wake(ctx, c, stop, row["role"])
+            except Refusal as r:  # a provider, git or regenerate failure parks this card; the rest of the board still flies
+                print(r.render())
+                records.fired(ctx, r, c["id"])
+                return _park(ctx, c, stop, f"the wake failed: [{r.code}] {r.cause}")
+            except subprocess.CalledProcessError as e:
+                err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+                last = next((l for l in reversed(err.splitlines()) if l.strip()), f"exit {e.returncode}")
+                return _park(ctx, c, stop, f"the wake failed: {last.strip()}")
             if why:
                 return _park(ctx, c, stop, why, eve)
             if waiting(ctx, c):  # the woken pilot asked a person: that question holds the card, a second would double the ask
@@ -400,6 +446,11 @@ def _round(ctx, args, tried, done):
         if capped(ctx):
             print(f"stopped: {capped(ctx)}")
             break
+        if why := away(ctx, c):
+            print(f"left {c['id']}: {why}")
+            tried.add(c["id"])
+            done[c["id"]] = "left"
+            continue
         print(f"--- {c['id']}: {c['title']}")
         before = len(records.read(ctx, "journal"))
         records.append(ctx, "flight", {"flight": os.environ["ADE_FLIGHT_ID"], "card": c["id"]})

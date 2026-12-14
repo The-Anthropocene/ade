@@ -1,13 +1,13 @@
 # id: ade.verbs.loop
-# what: drive a card through lane, build, review, test, land; journal each stage, stop at the first non-advance. Pilots: run it as a background task the harness tracks and reports the finish of (Claude Code's background Bash, or the equivalent in Codex, OpenCode and Pi), never a detached `&`, nohup or setsid shell, whose finish wakes nobody, and keep working: the flight band (Claude Code) or the cockpit terminal shows each stage, and the background task's own finish is the one wake; safe because the lane builds in its own worktree and branch, tests run in a detached checkout, and land waits only if the main checkout has uncommitted edits to the very paths the card changes or if the main checkout is not on the trunk branch, so do not edit a flying card's paths and keep the main checkout on trunk
-# cmd: ade loop CARD [--model ROLE=ENGINE:MODEL] [--effort ROLE=LEVEL] [--hold-land] [--json]
+# what: drive a card through lane, build, review, test, land; journal each stage, stop at the first non-advance. Pilots: run it the way the `ade conduct` entry says.
+# cmd: ade loop CARD [--model ROLE=ENGINE:MODEL] [--effort ROLE=LEVEL] [--hold-land] [--theirs] [--json]
 # reads: .ade/records.jsonl, lane, graph
 # writes: .ade/records.jsonl (journal rows and stage records), lane, main branch, .ade/lanes/CARD.lock (the running pid), .ade/lanes/CARD.lock.lk (its lock)
 import contextlib
 import json
 import os
 
-from ade import config, decisions, host, display, providers, records, stages, wait
+from ade import config, decisions, host, display, providers, push, records, stages, wait
 from ade.refuse import Refusal, refuse
 
 
@@ -39,9 +39,9 @@ def add(p):
 
 
 def stop_line(ctx, card, stage, outcome, nxt):
-    """The one JSON line a stop ends with. A stop for judgement also carries the open question nearest its deadline."""
+    """The one JSON line a stop ends with. A stop also carries the stopped card's own open question nearest its deadline, whatever the outcome."""
     row = {"card": card, "stage": stage, "outcome": outcome, "next": nxt}
-    qs = decisions.queue(ctx) if outcome in ("needs-judgement", "parked") else []
+    qs = [q for q in decisions.queue(ctx) if q.get("card") == card]
     if qs:
         row.update(question=qs[0]["text"], recommendation=qs[0].get("rec"), default=qs[0].get("default"),
                    deadline=qs[0].get("deadline"))
@@ -51,13 +51,24 @@ def stop_line(ctx, card, stage, outcome, nxt):
 QUIET = False  # set while the conductor runs a loop in-process, so a conduct run says the bill once
 
 
+def claude_bill(ctx):
+    # Which bill claude lanes run on, as one phrase; reads config only, never the key file.
+    spec = ctx.cfg["providers"].get("claude", {})
+    key = "ANTHROPIC_API_KEY" in spec.get("secrets", {})
+    host_key = next((k for k in providers.AUTH_ENV["claude"] if k in os.environ and not providers._scrubbed(spec, k, "claude")), None)  # the rule a lane's env uses
+    return ("the API key in [providers.claude] secrets" if key else f"the host {host_key}, not your Claude login" if host_key
+            else "your Claude login (plan usage)")
+
+
 def billing(ctx):
-    # Says which bill claude lanes run on; reads config only, never the key file. Silent when no role runs claude.
+    # Says which bill claude lanes run on. Silent when no role runs claude.
     if not QUIET and "claude" in {providers.engine(ctx, r) for r in ctx.cfg["roles"]}:
-        key = "ANTHROPIC_API_KEY" in ctx.cfg["providers"].get("claude", {}).get("secrets", {})
-        print("claude lanes: " + ("API key" if key else "login"))
+        print("claude lanes bill: " + claude_bill(ctx))
     if not QUIET and os.environ.get("ADE_PROVIDER") != "fake":  # a rehearsal pushes nothing, so says nothing
         mode = ctx.cfg["git"]["push"]
+        if mode in ("land", "pr") and not push.remote(ctx):
+            print(f"push: nothing is pushed: there is no remote {ctx.cfg['git']['remote']}")
+            return
         print("push: " + {"land": "trunk is pushed once merged", "pr": "ade/<card> is pushed and a pull request opened",
                           "manual": "nothing is pushed until `ade push`"}.get(mode, mode))
 
@@ -93,11 +104,10 @@ def run(args, cwd):
     with flight(args):
         ctx = config.load(cwd)
         with held(ctx, stages.card(ctx, args.card, args.theirs)["id"]):
-            return _run(args, cwd)
+            return _run(args, ctx)
 
 
-def _run(args, cwd):
-    ctx = config.load(cwd)
+def _run(args, ctx):
     c = stages.card(ctx, args.card, args.theirs)
     if c["status"] == "closed":  # a person's decision that it should not fly
         print(f"{c['id']} was closed: {c.get('closed_why', '')}")

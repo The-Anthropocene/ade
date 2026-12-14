@@ -9,8 +9,8 @@ import functools
 import importlib
 import os
 import pkgutil
+import re
 import sys
-from importlib import metadata
 
 import ade.verbs
 from ade import TAGLINE, config, host, records
@@ -28,23 +28,22 @@ def _version():
     from ade import install
     text = install.kit()
     if text.startswith("unknown"):
-        try:
-            return metadata.version("atlas-ade") + text[len("unknown"):]
-        except metadata.PackageNotFoundError:
-            return "(from a clone, not installed)"
+        return "(from a clone, not installed)"
     return text
 
 
 def parser():
     """The whole command line, built from each verb's own add(); the conductor's route is checked against it too."""
+    from ade.install import PROTECTED  # here, not at the top: install imports cli lazily
     p = argparse.ArgumentParser(prog="ade", description=TAGLINE + ".",
-                            epilog="Settings: ade.toml; find one with `ade config WORD`. ade.toml is protected: you may run `ade parts set` (and `ade setup`); name any other key to the person, who changes it and reruns `ade init`.")
+                            epilog="Settings: ade.toml; find one with `ade config WORD`. " + PROTECTED)
     p.add_argument("--version", action="version", version=f"ade {_version()}")
     sub = p.add_subparsers(dest="verb", required=True, metavar="<verb>")
     found = verbs()
     for name, mod in sorted(found.items()):
         what = (header(host.read(mod.__file__)) or {}).get("what", "")
-        sp = sub.add_parser(name, help=what, description=what)
+        first = re.split(r"[.;] ", what)[0].rstrip(".")
+        sp = sub.add_parser(name, help=first, description=what)
         if hasattr(mod, "add"):
             mod.add(sp)
     return p, found
@@ -71,7 +70,9 @@ def main(argv=None, cwd=None):
         return 2
     args = p.parse_args(argv)
     try:
-        return found[args.verb].run(args, cwd) or 0
+        code = found[args.verb].run(args, cwd) or 0
+        sys.stdout.flush()  # a short output is only written here, so a closed pipe must surface inside the try
+        return code
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # the exit flush must not raise again
         return 141  # the shell's code for a closed pipe

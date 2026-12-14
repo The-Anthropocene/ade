@@ -1,6 +1,6 @@
 # id: ade.verbs.cockpit
-# what: the pilot's view: every open card with its state and next command, plus budgets; orca mode opens it in Orca too
-# cmd: ade cockpit [--mode cli|orca|auto] [--follow] [--every SECONDS]
+# what: the pilot's view: every open card with its state and next command, plus budgets; orca or herdr mode opens it there too
+# cmd: ade cockpit [--mode cli|orca|herdr|auto] [--follow] [--every SECONDS]
 # reads: .ade/records.jsonl (journal, flight and outcome rows for the flight strips), source files
 # writes: .ade/cockpit.pid (the pid of a running --follow, removed when it ends; a second --follow closes itself)
 import os
@@ -49,6 +49,20 @@ def key(every):
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
+def vt_on():
+    # Windows consoles print escape codes as text until virtual-terminal processing is on
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.GetStdHandle(-11)
+        m = ctypes.c_ulong()
+        return bool(k.GetConsoleMode(h, ctypes.byref(m)) and k.SetConsoleMode(h, m.value | 4))  # 4 = ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    except Exception:
+        return False
+
+
 def follow(ctx, every):
     # one key only (d), which hands off to `ade decide --desk`; the cockpit itself never writes a record
     pidfile = ctx.root / ".ade" / "cockpit.pid"  # lets a starting loop see that a cockpit terminal is already open
@@ -64,9 +78,16 @@ def follow(ctx, every):
         pidfile.write_text(str(os.getpid()))
     except OSError:
         pass
+    vt = vt_on()
     try:
         while True:
-            print("\033[H\033[2J", end="")
+            if vt:
+                print("\033[H\033[2J", end="")
+            else:
+                os.system("cls")
+            if not ctx.root.exists():
+                print("project folder gone; cockpit closes")
+                return 0
             show(ctx)
             qs = decisions.queue(ctx) + decisions.waiting(ctx) if sys.stdin.isatty() else []
             if qs:
@@ -111,13 +132,17 @@ def strips(ctx):
     for f in [f for f in flights if f["flight"] == flights[-1]["flight"]]:
         rows = [r for r in journal if r["card"] == f["card"] and r["at"] >= f["at"]]
         last = rows[-1] if rows else None
-        if last and last.get("stage") == "land" and last["outcome"] == "done":
+        card = records.merged(ctx, "card").get(f["card"], {})
+        if card.get("status") == "closed":
+            lines.append(f"{f['card']} closed: {card.get('closed_why', '')}")
+        elif last and last.get("stage") == "land" and last["outcome"] == "done":
             sha = next((o["commit"] for o in reversed(records.read(ctx, "outcome")) if o["card"] == f["card"]), "")
             lines.append(f"{f['card']} landed {sha[:7]}")
         elif last and last["outcome"] == "needs-judgement":
             lines.append(f"{f['card']} parked: {last.get('note', '')}")
         else:
-            outcome = {r["stage"]: r["outcome"] for r in rows if "stage" in r}
+            start = max((i for i, r in enumerate(rows) if r.get("stage") == "lane"), default=0)  # this run only: from the last lane row
+            outcome = {r["stage"]: r["outcome"] for r in rows[start:] if "stage" in r}
             title = records.merged(ctx, "card").get(f["card"], {}).get("title", "")
             marks, current = [], False
             for s in stages.STAGES:
@@ -141,14 +166,19 @@ def show(ctx):
         nxt = "" if c["status"] == "landed" else f"  -> {next_command(ctx, c, journal)}"
         if c["status"] == "open" and conduct.waiting(ctx, c):
             q = conduct.holding(ctx, c)
-            state, nxt = "held", f"  -> ade decide --answer {q['id']} {(decisions.FORMS.get(q.get('rec')) or ['retry'])[0]}"
+            state, nxt = "held", f"  -> {decisions.release(q)}"
         print(f"  {c['id']:<5} {state:<24} {c['title']}{nxt}")
     if done:
         print(f"  {len(done)} landed")
     if not cards:
         print("  no cards: ade card add TITLE --path GLOB --done TEXT")
     if flights := records.read(ctx, "flight"):
-        print(f"flight {flights[-1]['flight']}: {flights[-1]['card']}")
+        fl = flights[-1]["flight"]
+        ids = list(dict.fromkeys(f["card"] for f in flights if f["flight"] == fl))
+        flying = [i for i in ids if cards.get(i, {}).get("status") == "open"]
+        over = "all landed" if all(cards.get(i, {}).get("status") == "landed" for i in ids) else "none still open"
+        print(f"flight {fl}: {', '.join(ids)}, still flying: {', '.join(flying)}" if flying
+              else f"last conduct flight {fl}: {', '.join(ids)}, {over}")
     qs = decisions.queue(ctx)
     print(f"decisions: {len(records.merged(ctx, 'decision'))}, {len(qs)} open question(s)"
           + (f", next due {qs[0].get('deadline') or 'no deadline'} ({qs[0]['id']}): ade decide --queue" if qs else ""))
