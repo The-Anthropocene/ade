@@ -4,6 +4,8 @@
 # reads: ade/parts.toml, ade.toml [parts]
 # writes: ade.toml [parts], or the machine defaults file outside a project
 import os
+import re
+import shutil
 import sys
 
 from ade import config, firstrun, host, parts
@@ -46,7 +48,8 @@ def _draw(panel, last):
         lines.append(f"\033[7m{row}\033[0m" if i == panel.at else row)
     lines += [""] + [f"warning: {w}" for w in panel.warnings()]
     print((f"\033[{last}A\033[J" if last else "") + "\n".join(lines), flush=True)
-    return len(lines)
+    cols = shutil.get_terminal_size().columns
+    return sum(max(1, -(-len(re.sub(r"\033\[[0-9;]*m", "", ln)) // cols)) for ln in lines)
 
 
 def _ask(prompt):

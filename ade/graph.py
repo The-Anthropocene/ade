@@ -141,7 +141,7 @@ def _binds(root, cfg, names=None):
     for name in sorted(set(names)):
         p = root / name
         script = matches(name, cfg["graph"]["scripts"]) and not matches(name, cfg["graph"]["exclude"])
-        if name != ROUTE and not script:
+        if name != ROUTE and not script or name.endswith(".md"):  # markdown is prose, never a script
             continue
         try:
             if not S_ISREG(p.stat().st_mode):

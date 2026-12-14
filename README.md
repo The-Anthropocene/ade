@@ -4,18 +4,20 @@ The meta-harness for your agentic workflows. It makes long-horizon programming w
 
 People discover coding agents, become dramatically more productive, start running several, encounter coordination problems, build their own machinery, and eventually find themselves maintaining that machinery. Atlas ADE makes it work: agents run in parallel, landings queue one at a time, and the project holds together over weeks instead of drifting.
 
-What's inside:
+## What makes it ADE
 
-- a scripted, deterministic conductor that wakes an agent only for the work that needs one;
-- a git worktree per card, with landings queued one at a time and undone if main goes red;
-- a review on every card, and opposite-engine review: Codex reviews what Claude Code built and Claude Code reviews what Codex built, so agents don't mark their own homework;
-- tests picked from a generated code graph, so each change runs the tests it reaches;
-- hooks on every agent call: secrets protected, shells guarded, a briefing before the first edit of a file, and just-in-time graph notes delivered to even your grepiest agent;
-- tool output shrunk: long output is kept whole in a local SQLite store and the agent gets only its head, tail and errors, with a handle to the rest;
-- rulings: a decision made once is recorded and put in front of every agent that works on the files it governs;
-- facts don't live in chat: records, rulings, generated handovers and briefs live in the repository, so a new session starts from what is known instead of re-deriving it;
-- usage per card and per engine, a cockpit, and crashed lanes caught and named;
-- one setup across Claude Code, Codex, OpenCode, Pi, Grok Build and Antigravity, on the sign-in you already have.
+- **Cards, not chats.** Each change is a card with its files and a done line. `ade card add` writes one; `ade cockpit` shows them all.
+- **One loop per card.** Lane, build, review, test, land, each card in its own git worktree. Landings queue one at a time and are undone if main goes red, and a crashed lane is caught and named.
+- **Built for long-horizon work.** A scripted, deterministic conductor runs the routine steps and wakes an agent only for building, reviewing and the stops that need judgement. The same stop twice goes to you, so a model never loops on its own mistake.
+- **Agents don't mark their own homework.** Every card gets a review from a separate seat that can send the work back. Opposite-engine review goes further: Codex reviews what Claude Code built, and Claude Code reviews what Codex built.
+- **Rulings.** A decision made once is recorded and put in front of every agent that works on the files it governs.
+- **Facts don't live in chat.** Records, rulings, generated handovers and briefs live in the repository, so a new session starts from what is known instead of re-deriving it.
+- **Hooks on every agent call.** Secrets protected, shells guarded, a briefing before the first edit of a file, and just-in-time graph notes delivered to even your grepiest agent.
+- **Tool output shrunk.** Long output is kept whole in a local SQLite store; the agent gets its head, tail and errors, with a handle to the rest.
+- **A graph of your code.** Each lane gets a briefing on just the files its card touches, and each change runs only the tests it reaches, so agents stop re-reading the whole repo.
+- **Usage per card.** `ade telemetry` shows what each card cost, per engine, every week.
+- **One setup across your harnesses.** Claude Code, Codex, OpenCode, Pi, Grok Build and Antigravity, on the sign-in you already have.
+- **Small on purpose.** The core is capped at 20,000 lines and 8 hooks, and `ade budget` prints where it stands. Small cards keep each diff, review and fix small.
 
 Needs git, Python 3.11 (or uv) and one of those engines signed in.
 
@@ -38,6 +40,8 @@ Needs git, Python 3.11 (or uv) and one of those engines signed in.
 
 ![How a card flies through ADE: you set the work, the pilot (the agent driving ADE) files cards, and the conductor flies each card through lane, build, review, test, land and push, with six hooks on every agent call](https://atlas-ade.dev/assets/flight-deck.png)
 
+## Install
+
 ```sh
 uv tool install atlas-ade    # or: pipx install atlas-ade
 ```
@@ -50,6 +54,10 @@ ade loop c1         # lane, build, review, test, land
 ade card show c1    # what landed, and its proof
 ```
 
+Run `ade` on its own and it shows you around:
+
+![ade on its own: the engines it found and every verb, grouped Start, Work, Look, Decide and Tools](https://atlas-ade.dev/assets/ade-welcome.png)
+
 In a repository you already have, start with `ade init --dry-run` to see what it would change, then `ade init`. Add a card with `ade card add "say hello" --path hello.py --done "it prints hello"` then fly it with `ade loop <id>`, using the id that command prints.
 
 You need git and one of Claude Code, Codex, OpenCode, Pi, Grok Build or Antigravity, installed and signed in. To try it without spending anything, run `ade rehearse` in a normal terminal: inside a sandboxed agent, such as Codex's sandbox, it stops with `lane.sandboxed` by design.
@@ -59,15 +67,6 @@ By default each landing pushes your trunk and an `ade-records` branch (cards and
 No account, no dependencies, nothing phones home. Python 3.11+ and the standard library.
 
 ADE runs each vendor's own unmodified CLI under your login. It never reads or stores that login, and it can run on an API key instead.
-
-## What makes it ADE
-
-- **Cards, not chats.** Each change is a card with its files and a done line. ade card add writes one; `ade cockpit` shows them all.
-- **One loop per card.** Lane, build, review, test, land, each card in its own worktree. A separate reviewer seat can send the work back.
-- **Built for long-horizon work.** Scripts run the routine steps, so model turns are spent on building, reviewing and the stops that need judgement. The same stop twice goes to you, so a model never loops on its own mistake.
-- **A graph of your code.** Each lane gets a briefing on just the files its card touches, so agents stop re-reading the whole repo.
-- **Usage per card.** `ade telemetry` shows what each card cost, per engine, every week.
-- **Small on purpose.** The core is capped at 20,000 lines and 8 hooks, and `ade budget` prints where it stands. Small cards keep each diff, review and fix small.
 
 ## Where this came from
 
